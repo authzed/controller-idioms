@@ -3,6 +3,7 @@ package fake
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -19,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	kscheme "k8s.io/client-go/kubernetes/scheme"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -1649,6 +1652,47 @@ spec:
 	require.Equal(t, "test-app", created.GetName())
 }
 
+// A "---" inside a document, such as in a field description, is not a
+// document separator: only a line that is exactly "---" is.
+func TestParseCRDsFromBytesDashesInsideADocument(t *testing.T) {
+	crd := `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: widgets.example.com
+spec:
+  group: example.com
+  names:
+    kind: Widget
+    plural: widgets
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: "a widget --- with dashes in its description"
+        properties:
+          spec:
+            type: object
+            description: |
+              a block description with a separator-looking line
+              ---
+              that is indented, so still part of this document
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: not-a-crd
+`
+	crds, err := parseCRDsFromBytes([]byte(crd))
+	require.NoError(t, err)
+	require.Len(t, crds, 1)
+	require.Equal(t, "widgets.example.com", crds[0].Name)
+	require.Contains(t, crds[0].Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Description, "---")
+}
+
 func TestParseCRDsFromBytesErrorHandling(t *testing.T) {
 	t.Run("InvalidYAML", func(t *testing.T) {
 		invalidYAML := `invalid: yaml: content: [unclosed`
@@ -2552,4 +2596,209 @@ spec:
 		require.NotNil(t, created)
 		require.Equal(t, "chained-gadget", created.GetName())
 	})
+}
+
+type actionRecorder interface {
+	Actions() []clienttesting.Action
+	PrependReactor(verb, resource string, reaction clienttesting.ReactionFunc)
+}
+
+func patchActions(t *testing.T, c dynamic.Interface) []clienttesting.PatchAction {
+	t.Helper()
+	var out []clienttesting.PatchAction
+	for _, a := range c.(actionRecorder).Actions() {
+		if pa, ok := a.(clienttesting.PatchAction); ok {
+			out = append(out, pa)
+		}
+	}
+	return out
+}
+
+func TestApplyRecordedAsPatchAction(t *testing.T) {
+	client := NewFakeDynamicClient(setupScheme())
+	cm := newConfigMap("cm", "ns")
+	gvr := getGVR(cm)
+
+	_, err := client.Resource(gvr).Namespace("ns").Apply(t.Context(), "cm", cm, metav1.ApplyOptions{FieldManager: "mgr", Force: true})
+	require.NoError(t, err)
+
+	pas := patchActions(t, client)
+	require.Len(t, pas, 1)
+	require.Equal(t, types.ApplyPatchType, pas[0].GetPatchType())
+	require.Equal(t, "ns", pas[0].GetNamespace())
+	require.Equal(t, "cm", pas[0].GetName())
+	require.Empty(t, pas[0].GetSubresource())
+	require.NotEmpty(t, pas[0].GetPatch())
+}
+
+func TestApplyStatusRecordsSubresource(t *testing.T) {
+	client := NewFakeDynamicClient(setupScheme())
+	cm := newConfigMap("cm", "ns")
+	gvr := getGVR(cm)
+
+	_, err := client.Resource(gvr).Namespace("ns").ApplyStatus(t.Context(), "cm", cm, metav1.ApplyOptions{FieldManager: "mgr"})
+	require.NoError(t, err)
+
+	pas := patchActions(t, client)
+	require.Len(t, pas, 1)
+	require.Equal(t, types.ApplyPatchType, pas[0].GetPatchType())
+	require.Equal(t, "status", pas[0].GetSubresource())
+}
+
+func TestPatchApplyTypeRecorded(t *testing.T) {
+	client := NewFakeDynamicClient(setupScheme())
+	cm := newConfigMap("cm", "ns")
+	gvr := getGVR(cm)
+	data, err := cm.MarshalJSON()
+	require.NoError(t, err)
+
+	_, err = client.Resource(gvr).Namespace("ns").Patch(t.Context(), "cm", types.ApplyPatchType, data, metav1.PatchOptions{FieldManager: "mgr"}, "status")
+	require.NoError(t, err)
+
+	pas := patchActions(t, client)
+	require.Len(t, pas, 1)
+	require.Equal(t, types.ApplyPatchType, pas[0].GetPatchType())
+	require.Equal(t, "status", pas[0].GetSubresource())
+	require.Equal(t, "cm", pas[0].GetName())
+}
+
+func TestApplyReactorCanFail(t *testing.T) {
+	client := NewFakeDynamicClient(setupScheme())
+	cm := newConfigMap("cm", "ns")
+	gvr := getGVR(cm)
+
+	simulated := errors.New("simulated apply failure")
+	client.(actionRecorder).PrependReactor("patch", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, simulated
+	})
+
+	_, err := client.Resource(gvr).Namespace("ns").Apply(t.Context(), "cm", cm, metav1.ApplyOptions{FieldManager: "mgr"})
+	require.ErrorIs(t, err, simulated)
+
+	_, err = client.Resource(gvr).Namespace("ns").Get(t.Context(), "cm", metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err), "object must not exist after failed apply: %v", err)
+}
+
+func TestApplyEnforcesUIDPrecondition(t *testing.T) {
+	existing := newConfigMap("cm", "ns")
+	existing.SetUID("uid-1")
+	client := NewFakeDynamicClient(setupScheme(), existing)
+	gvr := getGVR(existing)
+	ri := client.Resource(gvr).Namespace("ns")
+	opts := metav1.ApplyOptions{FieldManager: "mgr", Force: true}
+
+	withUID := func(name string, uid types.UID) *unstructured.Unstructured {
+		u := newConfigMap(name, "ns")
+		u.SetUID(uid)
+		return u
+	}
+
+	// Matching UID applies.
+	_, err := ri.Apply(t.Context(), "cm", withUID("cm", "uid-1"), opts)
+	require.NoError(t, err)
+
+	// A replaced object (different UID) is a 422 Invalid immutable-field
+	// error on the real API server, not a Conflict.
+	_, err = ri.Apply(t.Context(), "cm", withUID("cm", "uid-2"), opts)
+	require.True(t, apierrors.IsInvalid(err), "got %v", err)
+
+	// A UID against a nonexistent object is a Conflict and creates nothing.
+	_, err = ri.Apply(t.Context(), "gone", withUID("gone", "uid-1"), opts)
+	require.True(t, apierrors.IsConflict(err), "got %v", err)
+	_, err = ri.Get(t.Context(), "gone", metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err), "object must not be created: %v", err)
+
+	// No UID still creates.
+	_, err = ri.Apply(t.Context(), "fresh", newConfigMap("fresh", "ns"), opts)
+	require.NoError(t, err)
+}
+
+func TestApplyMergesOntoNonApplyWrites(t *testing.T) {
+	client := NewFakeDynamicClient(setupScheme())
+	gvr := getGVR(newConfigMap("cm", "ns"))
+	ri := client.Resource(gvr).Namespace("ns")
+	opts := metav1.ApplyOptions{FieldManager: "mgr", Force: true}
+	apply := func(data map[string]interface{}) *unstructured.Unstructured {
+		u := newConfigMap("cm", "ns")
+		u.Object["data"] = data
+		out, err := ri.Apply(t.Context(), "cm", u, opts)
+		require.NoError(t, err)
+		return out
+	}
+
+	apply(map[string]interface{}{"owned": "1"})
+
+	// an Update drops a field and adds another; a later apply must not
+	// resurrect the dropped field or lose the added one
+	live, err := ri.Get(t.Context(), "cm", metav1.GetOptions{})
+	require.NoError(t, err)
+	live.Object["data"] = map[string]interface{}{"owned": "1", "updated": "u"}
+	live.SetLabels(nil)
+	_, err = ri.Update(t.Context(), live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	u := newConfigMap("cm", "ns")
+	u.Object["data"] = map[string]interface{}{"owned": "2"}
+	u.SetLabels(nil)
+	out, err := ri.Apply(t.Context(), "cm", u, opts)
+	require.NoError(t, err)
+	require.Equal(t, map[string]interface{}{"owned": "2", "updated": "u"}, out.Object["data"])
+	require.Empty(t, out.GetLabels())
+
+	// an applied field the manager stops applying is still removed
+	out = apply(map[string]interface{}{"other": "x"})
+	require.Equal(t, map[string]interface{}{"other": "x", "updated": "u"}, out.Object["data"])
+}
+
+func TestApplyAfterDeleteCreatesFresh(t *testing.T) {
+	client := NewFakeDynamicClient(setupScheme())
+	cm := newConfigMap("cm", "ns")
+	gvr := getGVR(cm)
+	ri := client.Resource(gvr).Namespace("ns")
+	opts := metav1.ApplyOptions{FieldManager: "mgr", Force: true}
+
+	_, err := ri.Apply(t.Context(), "cm", cm, opts)
+	require.NoError(t, err)
+	require.NoError(t, ri.Delete(t.Context(), "cm", metav1.DeleteOptions{}))
+
+	fresh := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]interface{}{"name": "cm", "namespace": "ns"},
+		"data":       map[string]interface{}{"new": "v"},
+	}}
+	// another manager, so leftovers owned by "mgr" would not be pruned
+	out, err := ri.Apply(t.Context(), "cm", fresh, metav1.ApplyOptions{FieldManager: "other", Force: true})
+	require.NoError(t, err)
+	require.Equal(t, map[string]interface{}{"new": "v"}, out.Object["data"])
+	require.Empty(t, out.GetLabels())
+}
+
+func TestApplyKeepsStatusWrittenByUpdateStatus(t *testing.T) {
+	client := NewFakeDynamicClient(setupScheme())
+	gvr := appsv1.SchemeGroupVersion.WithResource("deployments")
+	ri := client.Resource(gvr).Namespace("ns")
+	opts := metav1.ApplyOptions{FieldManager: "mgr", Force: true}
+	dep := func(replicas int64) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   map[string]interface{}{"name": "d", "namespace": "ns"},
+			"spec":       map[string]interface{}{"replicas": replicas},
+		}}
+	}
+
+	_, err := ri.Apply(t.Context(), "d", dep(1), opts)
+	require.NoError(t, err)
+	live, err := ri.Get(t.Context(), "d", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NoError(t, unstructured.SetNestedField(live.Object, int64(1), "status", "readyReplicas"))
+	_, err = ri.UpdateStatus(t.Context(), live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	out, err := ri.Apply(t.Context(), "d", dep(2), opts)
+	require.NoError(t, err)
+	ready, _, err := unstructured.NestedInt64(out.Object, "status", "readyReplicas")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), ready)
 }
