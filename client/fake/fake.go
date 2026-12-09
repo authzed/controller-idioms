@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -53,6 +54,7 @@ type clientConfig struct {
 	gvrMappings map[schema.GroupVersionResource]string
 	openAPISpec string
 	objects     []runtime.Object
+	apiServer   bool
 }
 
 // WithCRDs adds CRDs to the fake client
@@ -132,7 +134,7 @@ func NewClient(scheme *runtime.Scheme, opts ...ClientOption) dynamic.Interface {
 	}
 
 	// Create client with appropriate spec; an empty path uses the embedded one.
-	return newFakeClientWithSpec(scheme, finalMappings, config.openAPISpec, allCRDs, config.objects...)
+	return newFakeClientWithSpec(scheme, finalMappings, config.openAPISpec, allCRDs, config.apiServer, config.objects...)
 }
 
 // NewFakeDynamicClient creates a fake dynamic client with apply support.
@@ -411,8 +413,9 @@ func createTypeConverterWithOpenAPISpec(specPath string, crds []*apiextensionsv1
 
 // newFakeClientWithSpec creates a dynamic.Interface with apply support
 // configured using a custom OpenAPI spec (the embedded one if specPath is
-// empty).
-func newFakeClientWithSpec(scheme *runtime.Scheme, gvrToListKind map[schema.GroupVersionResource]string, specPath string, crds []*apiextensionsv1.CustomResourceDefinition, objects ...runtime.Object) dynamic.Interface {
+// empty). With semantics set, writes get the API server bookkeeping
+// apiServer implements.
+func newFakeClientWithSpec(scheme *runtime.Scheme, gvrToListKind map[schema.GroupVersionResource]string, specPath string, crds []*apiextensionsv1.CustomResourceDefinition, semantics bool, objects ...runtime.Object) dynamic.Interface {
 	// Register CRD types with the scheme if provided
 	if len(crds) > 0 {
 		registerCRDTypesWithScheme(scheme, crds, gvrToListKind)
@@ -469,6 +472,17 @@ func newFakeClientWithSpec(scheme *runtime.Scheme, gvrToListKind map[schema.Grou
 			unstructuredObj.SetGroupVersionKind(gvk)
 			unstructuredObjects[i] = unstructuredObj
 		}
+	}
+
+	var semanticsReactor *apiServer
+	if semantics {
+		semanticsReactor = &apiServer{scheme: scheme, crdResources: crdResources, fieldManaged: fieldManagedTracker, crdApply: crdApply}
+		seeds := make([]*unstructured.Unstructured, len(unstructuredObjects))
+		for i, obj := range unstructuredObjects {
+			seeds[i] = obj.(*unstructured.Unstructured).DeepCopy()
+			unstructuredObjects[i] = seeds[i]
+		}
+		semanticsReactor.stampSeeds(seeds)
 	}
 
 	// Create upstream dynamic client with dynamic scheme and unstructured objects
@@ -532,6 +546,14 @@ func newFakeClientWithSpec(scheme *runtime.Scheme, gvrToListKind map[schema.Grou
 
 		return true, finalResult, nil
 	})
+
+	if semanticsReactor != nil {
+		// The semantics reactor answers writes itself, passing the final
+		// object to the reactors behind it; everything else falls through.
+		semanticsReactor.tracker = upstreamClient.Tracker()
+		semanticsReactor.rest = slices.Clone(upstreamClient.ReactionChain)
+		upstreamClient.ReactionChain = append([]clientgotesting.Reactor{semanticsReactor}, upstreamClient.ReactionChain...)
+	}
 
 	// Create our wrapper that properly handles Apply operations
 	return &fakeDynamicClient{
