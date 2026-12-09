@@ -71,7 +71,9 @@ var Done = state.NewTerminalStepFunc(func(ctx context.Context) {
 	NewQueueOperationsCtx().Done(ctx)
 })
 
-// Requeue is a handler that requeues the current key immediately and terminates the pipeline.
+// Requeue is a handler that requeues the current key rate-limited and terminates the pipeline.
+// Consecutive requeues of the same key back off exponentially; to poll at a
+// fixed interval, use RequeueAfter.
 // This is equivalent to calling queue.NewQueueOperationsCtx().Requeue(ctx) and returning.
 //
 // Usage:
@@ -79,7 +81,7 @@ var Done = state.NewTerminalStepFunc(func(ctx context.Context) {
 //	pipeline := state.Decision(
 //	  resourceReady,
 //	  continueProcessing,
-//	  queue.Requeue, // Not ready - try again immediately
+//	  queue.Requeue, // Not ready - try again, backing off
 //	)
 var Requeue = state.NewTerminalStepFunc(func(ctx context.Context) {
 	NewQueueOperationsCtx().Requeue(ctx)
@@ -102,7 +104,7 @@ func RequeueAfter(duration time.Duration) state.NewStep {
 	})
 }
 
-// RequeueErr creates a handler that records an error and requeues the current key immediately,
+// RequeueErr creates a handler that records an error and requeues the current key rate-limited,
 // then terminates the pipeline.
 // This is equivalent to calling queue.NewQueueOperationsCtx().RequeueErr(ctx, err) and returning.
 //

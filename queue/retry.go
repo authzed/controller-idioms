@@ -9,12 +9,14 @@ import (
 
 // ShouldRetry returns true if the error is transient.
 // It returns a delay if the server suggested one.
+// RequeueAPIErr uses only the delay, not the bool: it requeues either way.
 func ShouldRetry(err error) (bool, time.Duration) {
 	if seconds, shouldRetry := apierrors.SuggestsClientDelay(err); shouldRetry {
 		return true, time.Duration(seconds) * time.Second
 	}
 	if utilnet.IsConnectionReset(err) ||
 		apierrors.IsInternalError(err) ||
+		apierrors.IsServiceUnavailable(err) ||
 		apierrors.IsTimeout(err) ||
 		apierrors.IsServerTimeout(err) ||
 		apierrors.IsTooManyRequests(err) ||

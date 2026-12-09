@@ -125,6 +125,43 @@ func TestControllerEventsBroadcast(t *testing.T) {
 	}, 5*time.Second, 1*time.Millisecond)
 }
 
+// A pass that requeues with an error must leave the key's rate-limiter
+// failures in place, so consecutive errors back off exponentially; a pass
+// that ends Done or RequeueAfter forgets them.
+func TestControllerErrorRequeueBacksOff(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "example.com", Version: "v1", Resource: "mytypes"}
+	ops := queue.NewQueueOperationsCtx()
+	var outcome func(context.Context)
+	controller := NewOwnedResourceController(textlogger.NewLogger(textlogger.NewConfig()), "my-controller", gvr, ops, nil, record.NewBroadcaster(),
+		func(ctx context.Context, _ schema.GroupVersionResource, _, _ string) { outcome(ctx) })
+	key := cachekeys.GVRMetaNamespaceKeyer(gvr, "test/a")
+	controller.Queue.Add(key)
+
+	outcome = func(ctx context.Context) { ops.RequeueErr(ctx, fmt.Errorf("boom")) }
+	for want := 1; want <= 3; want++ {
+		controller.processNext(t.Context())
+		require.Equal(t, want, controller.Queue.NumRequeues(key), "after %d failed passes", want)
+	}
+
+	outcome = func(ctx context.Context) { ops.RequeueAfter(ctx, time.Millisecond) }
+	controller.processNext(t.Context())
+	require.Equal(t, 0, controller.Queue.NumRequeues(key), "RequeueAfter forgets the failures")
+
+	outcome = func(ctx context.Context) { ops.RequeueErr(ctx, fmt.Errorf("boom")) }
+	controller.processNext(t.Context())
+	outcome = func(ctx context.Context) { ops.Done(ctx) }
+	controller.processNext(t.Context())
+	require.Equal(t, 0, controller.Queue.NumRequeues(key), "Done forgets the failures")
+
+	// A plain Requeue is rate-limited too, so it backs off the same way.
+	controller.Queue.Add(key)
+	outcome = func(ctx context.Context) { ops.Requeue(ctx) }
+	for want := 1; want <= 2; want++ {
+		controller.processNext(t.Context())
+		require.Equal(t, want, controller.Queue.NumRequeues(key), "after %d plain requeues", want)
+	}
+}
+
 type fakeEventSink struct {
 	mu     sync.Mutex
 	Events map[types.UID]*v1.Event

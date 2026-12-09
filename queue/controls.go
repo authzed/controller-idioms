@@ -6,7 +6,7 @@
 // The queue operations are:
 //
 // - Done (stop processing the current key)
-// - Requeue (requeue the current key)
+// - Requeue (requeue the current key rate-limited, backing off while it repeats)
 // - RequeueAfter (wait for some period of time before requeuing the current key)
 // - ReqeueueErr (record an error and requeue)
 // - RequeueAPIError (requeue after waiting according to the priority and fairness response from the apiserver)
@@ -118,13 +118,17 @@ func (c *Operations) RequeueAfter(duration time.Duration) {
 	c.requeueAfter(duration)
 }
 
-// Requeue requeues the current key immediately.
+// Requeue requeues the current key rate-limited: under
+// manager.OwnedResourceController, consecutive requeues of the same key back
+// off exponentially until a pass ends Done or RequeueAfter. To poll at a
+// fixed interval, use RequeueAfter.
 func (c *Operations) Requeue() {
 	defer c.cancel()
 	c.requeueAfter(0)
 }
 
-// RequeueErr sets err on the object and requeues the current key.
+// RequeueErr sets err on the object and requeues the current key
+// rate-limited, as Requeue does.
 func (c *Operations) RequeueErr(err error) {
 	defer c.cancel()
 	c.err = err
@@ -132,21 +136,23 @@ func (c *Operations) RequeueErr(err error) {
 }
 
 // RequeueAPIErr checks to see if `err` is a kube api error with retry data.
-// If so, it requeues after the suggested wait period; if it is retryable
-// without one, it requeues immediately; otherwise it marks the key done.
-// Exactly one queue operation fires.
+// If so, it requeues after the suggested wait period; otherwise it requeues
+// rate-limited, as Requeue does, so repeated errors back off. It never marks
+// the key done for an error: an API error means the pass did not complete,
+// so the key must stay queued. A nil err has nothing to retry and marks the
+// key done. Exactly one queue operation fires.
 func (c *Operations) RequeueAPIErr(err error) {
 	defer c.cancel()
 	c.err = err
-	retry, after := ShouldRetry(err)
-	switch {
-	case retry && after > 0:
-		c.RequeueAfter(after)
-	case retry:
-		c.Requeue()
-	default:
+	if err == nil {
 		c.Done()
+		return
 	}
+	if _, after := ShouldRetry(err); after > 0 {
+		c.RequeueAfter(after)
+		return
+	}
+	c.Requeue()
 }
 
 // Error returns the last recorded error, if any
