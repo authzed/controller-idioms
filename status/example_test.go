@@ -171,6 +171,41 @@ func scaleDown(ctx context.Context) context.Context {
 	return ctx
 }
 
+// A step that writes the Widget itself, here to label it, moves its
+// resourceVersion, so a status write that sends the one the pass started
+// with would conflict. Wrote hands the status write the resourceVersion the
+// label write returned.
+func ExampleWrote() {
+	w := widget.New("nightly")
+	w.ResourceVersion = "6"
+
+	pass := status.Batched(widgetKey, patch,
+		state.Do(labelTier),
+		state.Do(markReady),
+		queue.Done,
+	)
+
+	run(w, pass)
+
+	// Output:
+	// label: tier=gold
+	// write: resourceVersion=7 Ready=True
+	// queue: done
+}
+
+func labelTier(ctx context.Context) context.Context {
+	resourceVersion := applyLabel(widgetKey.MustValue(ctx), "tier", "gold")
+	status.Wrote(ctx, resourceVersion)
+	return ctx
+}
+
+// applyLabel stands in for the client's Apply of a label. It returns the
+// resourceVersion the write produced.
+func applyLabel(_ *widget.Widget, key, value string) string {
+	fmt.Printf("label: %s=%s\n", key, value)
+	return "7"
+}
+
 // Update and Pending also come as functions, for a pass with no Handle. The
 // function passed to Update is checked against the Batched object when the
 // status is written, not by the compiler, so a Handle is the better choice.
@@ -195,9 +230,13 @@ func ExampleUpdate() {
 	// queue: done
 }
 
-// patch stands in for the client's UpdateStatus. It prints each write.
+// patch stands in for the client's UpdateStatus. It prints each write, with
+// the resourceVersion it is conditional on, if any.
 func patch(_ context.Context, w *widget.Widget) error {
 	write := []string{}
+	if w.ResourceVersion != "" {
+		write = append(write, "resourceVersion="+w.ResourceVersion)
+	}
 	if w.Status.ObservedGeneration != 0 {
 		write = append(write, fmt.Sprintf("observedGeneration=%d", w.Status.ObservedGeneration))
 	}

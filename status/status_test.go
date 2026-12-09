@@ -575,6 +575,143 @@ func TestWriteAfterFlushDoesNotSendStaleResourceVersion(t *testing.T) {
 	require.NotNil(t, patched.FindStatusCondition("Degraded"))
 }
 
+func wrote(rv string) state.NewStep {
+	return state.Do(func(ctx context.Context) context.Context {
+		Wrote(ctx, rv)
+		return ctx
+	})
+}
+
+// A step that writes the object itself moves its resourceVersion; the status
+// write that follows must carry the new one, not the entry object's.
+func TestWroteMovesThePrecondition(t *testing.T) {
+	t.Run("end write", func(t *testing.T) {
+		obj := newMyObject()
+		obj.SetResourceVersion("1")
+		ctx, ctxObject, _, patchStatus, events, patched := queueFixture(t, obj, nil)
+
+		state.Run(ctx, Batched(ctxObject, patchStatus,
+			wrote("7"),
+			state.Do(setReady),
+			queue.Done,
+		))
+
+		require.Equal(t, []string{"patch", "done"}, *events)
+		require.Equal(t, "7", (*patched).GetResourceVersion())
+		require.Equal(t, "1", obj.GetResourceVersion(), "the context object must not be mutated")
+	})
+
+	t.Run("after a Flush", func(t *testing.T) {
+		obj := newMyObject()
+		obj.SetResourceVersion("1")
+		ctx, ctxObject, _, patchStatus, events, patched := queueFixture(t, obj, nil)
+
+		state.Run(ctx, Batched(ctxObject, patchStatus,
+			state.Do(setReady),
+			Flush(ctxObject, patchStatus),
+			wrote("9"),
+			state.Do(setDegraded),
+			queue.Done,
+		))
+
+		require.Equal(t, []string{"patch", "patch", "done"}, *events)
+		require.Equal(t, "9", (*patched).GetResourceVersion())
+	})
+
+	t.Run("used once", func(t *testing.T) {
+		obj := newMyObject()
+		obj.SetResourceVersion("1")
+		ctx, ctxObject, _, _, _, _ := queueFixture(t, obj, nil)
+		var rvs []string
+		patchStatus := func(_ context.Context, o *MyObject) error {
+			rvs = append(rvs, o.GetResourceVersion())
+			return nil
+		}
+
+		state.Run(ctx, Batched(ctxObject, patchStatus,
+			wrote("7"),
+			state.Do(setReady),
+			Flush(ctxObject, patchStatus),
+			state.Do(setDegraded),
+			queue.Done,
+		))
+
+		require.Equal(t, []string{"7", ""}, rvs, "the Flush moved the resourceVersion past 7")
+	})
+
+	t.Run("kept by a write with nothing to change", func(t *testing.T) {
+		obj := newMyObject()
+		obj.SetResourceVersion("1")
+		ctx, ctxObject, _, patchStatus, events, patched := queueFixture(t, obj, nil)
+
+		state.Run(ctx, Batched(ctxObject, patchStatus,
+			wrote("7"),
+			Flush(ctxObject, patchStatus),
+			state.Do(setReady),
+			queue.Done,
+		))
+
+		require.Equal(t, []string{"patch", "done"}, *events, "the Flush had nothing to write")
+		require.Equal(t, "7", (*patched).GetResourceVersion())
+	})
+
+	t.Run("kept by a failed write", func(t *testing.T) {
+		obj := newMyObject()
+		obj.SetResourceVersion("1")
+		ctx, ctxObject, _, _, _, _ := queueFixture(t, obj, nil)
+		var rvs []string
+		failing := func(_ context.Context, o *MyObject) error {
+			rvs = append(rvs, o.GetResourceVersion())
+			return errors.New("boom")
+		}
+		patchStatus := func(_ context.Context, o *MyObject) error {
+			rvs = append(rvs, o.GetResourceVersion())
+			return nil
+		}
+
+		state.Run(ctx, Batched(ctxObject, patchStatus,
+			wrote("7"),
+			state.Do(setReady),
+			state.Do(func(ctx context.Context) context.Context {
+				b, _ := boxKey.Value(ctx)
+				require.ErrorContains(t, write(ctx, b, ctxObject, failing), "boom")
+				return ctx
+			}),
+			state.Do(setDegraded),
+			queue.Done,
+		))
+
+		require.Equal(t, []string{"7", "7"}, rvs)
+	})
+
+	t.Run("Handle", func(t *testing.T) {
+		obj := newMyObject()
+		obj.SetResourceVersion("1")
+		ctx, ctxObject, _, patchStatus, _, patched := queueFixture(t, obj, nil)
+		h := Of[*MyObject](ctxObject)
+
+		state.Run(ctx, h.Batched(patchStatus,
+			state.Do(func(ctx context.Context) context.Context {
+				h.Wrote(ctx, "7")
+				h.Set(ctx, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ok"})
+				return ctx
+			}),
+			queue.Done,
+		))
+
+		require.Equal(t, "7", (*patched).GetResourceVersion())
+	})
+}
+
+func TestWroteOutsideBatchedIsALoggedNoop(t *testing.T) {
+	errs := captureErrors(t)
+
+	Wrote(t.Context(), "7")
+	Of(typedctx.WithDefault[*MyObject](nil)).Wrote(t.Context(), "7")
+
+	require.Len(t, errs(), 2)
+}
+
 func TestFlushErrorWithoutQueueIsReportedAndStops(t *testing.T) {
 	getErrors := captureErrors(t)
 	ctxObject := typedctx.WithDefault[*MyObject](nil)

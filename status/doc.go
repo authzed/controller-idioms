@@ -67,11 +67,11 @@
 // # Handle
 //
 // Of fixes the object type once, at package level, and returns a Handle
-// whose Batched, Flush, Set, Remove, Update and Pending need no object key
-// and no type argument: Update takes a func(K) the compiler checks, where
-// the package-level Update is checked against the Batched object only when
-// the status is written. A Handle also reaches its own extent from inside
-// another object's.
+// whose Batched, Flush, Set, Remove, Update, Pending and Wrote need no
+// object key and no type argument: Update takes a func(K) the compiler
+// checks, where the package-level Update is checked against the Batched
+// object only when the status is written. A Handle also reaches its own
+// extent from inside another object's.
 //
 // # Flush timing and the queue
 //
@@ -110,6 +110,22 @@
 // best-effort by design, not a bug. Callers on a deletion path should either
 // keep finalizer removal outside the Batched extent, or accept best-effort
 // status reporting once the finalizer is gone.
+//
+// # resourceVersion preconditions
+//
+// The first status write of an extent carries the resourceVersion of the
+// object the pass started with, so a patchStatus that sends it (an
+// UpdateStatus, say) fails with a Conflict if the object changed since it
+// was read. A later write, after a Flush, sends none: the Flush moved the
+// live resourceVersion, and the pass knows only that it did.
+//
+// A step that writes the object itself, to apply a label for example,
+// moves the resourceVersion too, and the status write would then conflict
+// with the pass's own write. Such a step calls Wrote with the
+// resourceVersion its write returned, and the next status write sends that
+// one instead. ExampleWrote shows it. When extents are nested, use the
+// Handle's Wrote, so the resourceVersion reaches the extent of the object
+// that was written.
 //
 // # Outside a Batched extent
 //

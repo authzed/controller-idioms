@@ -64,6 +64,13 @@ func (h Handle[K]) Update(ctx context.Context, mutate func(K)) {
 	recordIn(ctx, h.key, func(o Object) { mutate(o.(K)) }, "status.Handle.Update")
 }
 
+// Wrote records that a step wrote the Handle's object itself and that the
+// write returned resourceVersion, so the Handle's next status write uses it
+// as its precondition. See Wrote.
+func (h Handle[K]) Wrote(ctx context.Context, resourceVersion string) {
+	wroteIn(ctx, h.key, resourceVersion, "status.Handle.Wrote")
+}
+
 // Pending is the object with every mutation recorded so far in the Handle's
 // extent applied. See Pending.
 func (h Handle[K]) Pending(ctx context.Context) K {
