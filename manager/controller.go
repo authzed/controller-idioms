@@ -12,7 +12,9 @@
 // `OwnedResourceController` implements the most common pattern for a
 // controller: reconciling a single resource type via a workqueue. On Start,
 // it begins processing objects from the queue, but it doesn't start any
-// informers itself; that is the responsibility of the caller.
+// informers itself; that is the responsibility of the caller. A controller
+// that doesn't use a v1 registry builds one with NewOwnedController; see
+// ExampleNewOwnedController.
 package manager
 
 import (
@@ -96,19 +98,45 @@ type OwnedResourceController struct {
 	sync     SyncFunc
 }
 
-func NewOwnedResourceController(log logr.Logger, name string, owned schema.GroupVersionResource, key queue.OperationsContext, registry *typed.Registry, broadcaster record.EventBroadcaster, syncFunc SyncFunc) *OwnedResourceController {
-	return &OwnedResourceController{
+// OwnedResourceControllerOption customizes an OwnedResourceController at
+// construction time.
+type OwnedResourceControllerOption func(*OwnedResourceController)
+
+// WithQueue supplies the controller's workqueue. When given, no default queue
+// is built.
+func WithQueue(q workqueue.TypedRateLimitingInterface[string]) OwnedResourceControllerOption {
+	return func(c *OwnedResourceController) { c.Queue = q }
+}
+
+// NewOwnedController returns an OwnedResourceController for a controller that
+// reads informers.Caches rather than a v1 typed.Registry: it is
+// NewOwnedResourceController without the registry, and leaves Registry nil.
+func NewOwnedController(log logr.Logger, name string, owned schema.GroupVersionResource, key queue.OperationsContext, broadcaster record.EventBroadcaster, syncFunc SyncFunc, opts ...OwnedResourceControllerOption) *OwnedResourceController {
+	return NewOwnedResourceController(log, name, owned, key, nil, broadcaster, syncFunc, opts...)
+}
+
+// NewOwnedResourceController returns an OwnedResourceController whose
+// handlers look their informers up in registry. A controller that reads
+// informers.Caches has no registry: use NewOwnedController.
+func NewOwnedResourceController(log logr.Logger, name string, owned schema.GroupVersionResource, key queue.OperationsContext, registry *typed.Registry, broadcaster record.EventBroadcaster, syncFunc SyncFunc, opts ...OwnedResourceControllerOption) *OwnedResourceController {
+	c := &OwnedResourceController{
 		log:               log,
 		BasicController:   NewBasicController(name),
 		OperationsContext: key,
 		Registry:          registry,
 		Owned:             owned,
-		Queue: workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[string](), workqueue.TypedRateLimitingQueueConfig[string]{
-			Name: name + "_queue",
-		}),
-		Recorder: broadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: name}),
-		sync:     syncFunc,
+		Recorder:          broadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: name}),
+		sync:              syncFunc,
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	if c.Queue == nil {
+		c.Queue = workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[string](), workqueue.TypedRateLimitingQueueConfig[string]{
+			Name: name + "_queue",
+		})
+	}
+	return c
 }
 
 func (c *OwnedResourceController) Start(ctx context.Context, numThreads int) {
