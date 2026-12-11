@@ -12,6 +12,7 @@ import (
 	"github.com/authzed/controller-idioms/conditions"
 	"github.com/authzed/controller-idioms/finalizer"
 	"github.com/authzed/controller-idioms/handler"
+	"github.com/authzed/controller-idioms/pause"
 	"github.com/authzed/controller-idioms/queue"
 	"github.com/authzed/controller-idioms/queue/fake"
 	"github.com/authzed/controller-idioms/state"
@@ -19,7 +20,7 @@ import (
 )
 
 // composedObject implements component.KubeObject (metav1.Object +
-// runtime.Object) and carries status conditions.
+// runtime.Object) and pause.HasStatusConditions.
 type composedObject struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata"`
@@ -38,8 +39,8 @@ func (o *composedObject) DeepCopyObject() runtime.Object {
 }
 
 // TestStatePipelineComposition runs a realistic reconcile-shaped pipeline:
-// box allocation → a BRIDGED old-style SetFinalizerHandler → work that fills
-// the box → queue.Done, and asserts that outcome recording
+// box allocation → a BRIDGED old-style SetFinalizerHandler → native Pause →
+// work that fills the box → queue.Done, and asserts that outcome recording
 // flows through ambient middleware.
 func TestStatePipelineComposition(t *testing.T) {
 	ctxObject := typedctx.WithDefault[*composedObject](nil)
@@ -90,6 +91,8 @@ func TestStatePipelineComposition(t *testing.T) {
 				Next: handler.NewHandler(next, "next"),
 			}
 		}),
+		pause.Pause("example.com/paused", typedctx.AsCtxKey(ctxObject),
+			func(_ context.Context, _ *composedObject) error { return nil }),
 		state.Do(func(ctx context.Context) context.Context {
 			// ctx threading survived the bridge: the refreshed object is visible
 			seenFinalizers = ctxObject.MustValue(ctx).GetFinalizers()
