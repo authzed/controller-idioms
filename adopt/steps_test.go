@@ -20,6 +20,7 @@ import (
 	"github.com/authzed/ctxkey"
 
 	clientfake "github.com/authzed/controller-idioms/client/fake"
+	"github.com/authzed/controller-idioms/idiomtest"
 	"github.com/authzed/controller-idioms/informers"
 	"github.com/authzed/controller-idioms/queue"
 	queuefake "github.com/authzed/controller-idioms/queue/fake"
@@ -798,26 +799,34 @@ func TestVisibleReappliesMissingScopeLabel(t *testing.T) {
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "creds", Labels: map[string]string{"example.com/managed": "true"}},
 	}
-	client := clientfake.NewFakeDynamicClient(kscheme.Scheme, secret)
-	secrets := newSecretResource(t, conv, client)
+	f := idiomtest.New(t, idiomtest.WithObjects(secret))
+	secrets := f.NewResource[*corev1.Secret, *applycorev1.SecretApplyConfiguration](
+		conv, corev1.SchemeGroupVersion.WithResource("secrets"),
+		func(nn types.NamespacedName) *applycorev1.SecretApplyConfiguration {
+			return applycorev1.Secret(nn.Name, nn.Namespace)
+		},
+	)
 
 	owner := types.NamespacedName{Namespace: "ns", Name: "owner-1"}
 	adoptee := types.NamespacedName{Namespace: "ns", Name: "creds"}
 	ctxAdopted := ctxkey.New[*corev1.Secret]()
 	cfg := New(secrets, ctxStepsOwner, ctxStepsAdoptee, ctxAdopted)
 
-	ctx, ctrls := newStepsCtx(owner, adoptee)
-	state.Run(ctx, state.Sequence(Visible(cfg), queue.Done))
-	require.Equal(t, 1, ctrls.DoneCallCount())
-	require.Equal(t, 0, ctrls.RequeueAPIErrCallCount())
+	f.Run(
+		state.Do(func(ctx context.Context) context.Context {
+			return ctxStepsAdoptee.WithValue(ctxStepsOwner.WithValue(ctx, owner), adoptee)
+		}),
+		Visible(cfg),
+		queue.Done,
+	).RequireDone(t)
 
-	u, err := client.Resource(corev1.SchemeGroupVersion.WithResource("secrets")).Namespace("ns").Get(context.Background(), "creds", metav1.GetOptions{})
+	u, err := f.Client().Resource(corev1.SchemeGroupVersion.WithResource("secrets")).Namespace("ns").Get(context.Background(), "creds", metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "true", u.GetLabels()[scope])
 	require.Equal(t, "true", u.GetLabels()["example.com/managed"])
 
 	var applies []clientgotesting.PatchAction
-	for _, a := range client.(clientgotesting.FakeClient).Actions() {
+	for _, a := range f.Actions() {
 		if pa, ok := a.(clientgotesting.PatchAction); ok && pa.GetPatchType() == types.ApplyPatchType {
 			applies = append(applies, pa)
 		}
@@ -832,27 +841,15 @@ func TestVisibleReappliesMissingScopeLabel(t *testing.T) {
 // returned live client records what a step does to the live store.
 func newStaleCacheResource(t *testing.T, conv resource.Conventions, seeded *corev1.Secret, liveObjects ...runtime.Object) (*resource.Resource[*corev1.Secret, *applycorev1.SecretApplyConfiguration], dynamic.Interface) {
 	t.Helper()
-	cached := newSecretResource(t, conv, clientfake.NewFakeDynamicClient(kscheme.Scheme, seeded))
+	secretsGVR := corev1.SchemeGroupVersion.WithResource("secrets")
+	newPatch := func(nn types.NamespacedName) *applycorev1.SecretApplyConfiguration {
+		return applycorev1.Secret(nn.Name, nn.Namespace)
+	}
+	f := idiomtest.New(t, idiomtest.WithObjects(seeded))
+	idx := resource.New[*corev1.Secret](conv, nil, f.Client(), secretsGVR, newPatch).OwnerIndex()
+	cache := f.Cache[*corev1.Secret](secretsGVR, informers.WithIndex(idx))
 	live := clientfake.NewFakeDynamicClient(kscheme.Scheme, liveObjects...)
-	return resource.New(conv, cached.Cache(), live, stepsSecretGVR, newStepsSecretPatch), live
-}
-
-var stepsSecretGVR = corev1.SchemeGroupVersion.WithResource("secrets")
-
-func newStepsSecretPatch(nn types.NamespacedName) *applycorev1.SecretApplyConfiguration {
-	return applycorev1.Secret(nn.Name, nn.Namespace)
-}
-
-// newSecretResource builds a Secret Resource over client, with a synced
-// Cache that has Resource.OwnerIndex() installed. The Cache is closed when
-// the test ends.
-func newSecretResource(t *testing.T, conv resource.Conventions, client dynamic.Interface) *resource.Resource[*corev1.Secret, *applycorev1.SecretApplyConfiguration] {
-	t.Helper()
-	idx := resource.New[*corev1.Secret](conv, nil, client, stepsSecretGVR, newStepsSecretPatch).OwnerIndex()
-	cache := informers.NewSet().Watch[*corev1.Secret](informers.NewCluster(client), stepsSecretGVR, informers.WithIndex(idx))
-	t.Cleanup(cache.Close)
-	waitForStepsSync(t, cache)
-	return resource.New(conv, cache, client, stepsSecretGVR, newStepsSecretPatch)
+	return resource.New(conv, cache, live, secretsGVR, newPatch), live
 }
 
 func requireSecretAbsent(t *testing.T, live dynamic.Interface, name string) {
