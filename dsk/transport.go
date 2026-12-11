@@ -29,6 +29,7 @@ var transportCodecs = scheme.Codecs
 type dskTransport struct {
 	underlying http.RoundTripper
 	engine     *engine
+	faults     *faultSet
 	tb         TB
 	cluster    string
 }
@@ -36,6 +37,15 @@ type dskTransport struct {
 func (t *dskTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	gvr, ns, ok := gvrFromPath(req.URL.Path)
 	isWatch := req.URL.Query().Get("watch") == "true"
+
+	if ok {
+		// Watch and list requests have no name segment in the path, so name is
+		// always "" for watches. OnName() selectors will not match watch faults.
+		name := objectNameFromPath(req.URL.Path)
+		if err := t.faults.apply(req.Context(), t.cluster, faultVerb(req.Method, name, isWatch), gvr, ns, name, subresourceFromPath(req.URL.Path)); err != nil {
+			return nil, err
+		}
+	}
 
 	// Pre-increment pendingAnyEvent BEFORE the write to avoid a race between
 	// the response arriving and the watch event arriving.
@@ -302,4 +312,67 @@ func httpMethodToVerb(method string) string {
 	default:
 		return strings.ToLower(method)
 	}
+}
+
+// faultVerb returns the verb a fake client's action would carry for an HTTP
+// request, so a fault matches the same calls on both paths: a GET or DELETE
+// with no object name is a list or delete-collection, and a GET with
+// watch=true is a watch.
+func faultVerb(method, name string, isWatch bool) string {
+	switch {
+	case isWatch:
+		return "watch"
+	case method == http.MethodGet && name == "":
+		return "list"
+	case method == http.MethodDelete && name == "":
+		return "delete-collection"
+	}
+	return httpMethodToVerb(method)
+}
+
+// subresourceFromPath returns the subresource segment of a Kubernetes API path
+// (e.g. "status" for /api/v1/namespaces/ns/pods/name/status), or "" for the
+// main resource and for unrecognised paths.
+func subresourceFromPath(path string) string {
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	baseLen := pathBaseLen(parts)
+	if baseLen > 0 && len(parts) > baseLen+1 {
+		return parts[baseLen+1]
+	}
+	return ""
+}
+
+// pathBaseLen returns how many leading segments the resource collection path
+// occupies, or 0 for an unrecognised path.
+func pathBaseLen(parts []string) int {
+	switch {
+	case len(parts) >= 5 && parts[0] == "api" && parts[2] == "namespaces":
+		return 5 // api / version / namespaces / ns / resource
+	case len(parts) >= 3 && parts[0] == "api":
+		return 3 // api / version / resource
+	case len(parts) >= 6 && parts[0] == "apis" && parts[3] == "namespaces":
+		return 6 // apis / group / version / namespaces / ns / resource
+	case len(parts) >= 4 && parts[0] == "apis":
+		return 4 // apis / group / version / resource
+	}
+	return 0
+}
+
+// objectNameFromPath returns the object name for a named Kubernetes API
+// request: the first segment after the resource collection, so a subresource
+// path gives the name, not the subresource.
+//
+//	/api/v1/namespaces/{ns}/pods/{name}           → "name"
+//	/api/v1/namespaces/{ns}/pods/{name}/status    → "name" (not "status")
+//	/api/v1/nodes/{name}                          → "name"
+//
+// It returns "" for collection requests (no object name) and unrecognised
+// paths.
+func objectNameFromPath(path string) string {
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	baseLen := pathBaseLen(parts)
+	if baseLen > 0 && len(parts) > baseLen {
+		return parts[baseLen]
+	}
+	return ""
 }

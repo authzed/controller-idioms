@@ -3,6 +3,7 @@
 package dsk_test
 
 import (
+	"errors"
 	"slices"
 	"strconv"
 	"testing"
@@ -10,10 +11,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -159,6 +162,82 @@ func TestExample_Advance(t *testing.T) {
 	})
 }
 
+// A controller records on each Widget's status the generation it has seen.
+// The first status write fails with a conflict, as one that raced another
+// writer would. The fault needs no change to the controller: it retries, and
+// the test checks that it gets there.
+func TestExample_InjectFault(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := dsk.New(t)
+		client := newClient(t, d)
+		var failures []error
+		startController(t, d, client, func(name string) (requeueAfter time.Duration) {
+			if err := markObserved(t, client, name); err != nil {
+				failures = append(failures, err)
+				return time.Second // try again in a second
+			}
+			return 0
+		})
+
+		conflict := apierrors.NewConflict(widget.GVR.GroupResource(), "web", errors.New("the object has been modified"))
+		d.InjectFault(dsk.ErrorFault(conflict).OnVerb("update").OnSubresource("status").Times(1))
+
+		create(t, client, widget.GVR, newWidget("web", 3))
+		d.TickUntilSteady(2)
+		if len(failures) != 1 || !apierrors.IsConflict(failures[0]) {
+			t.Fatalf("failures = %v, want one conflict", failures)
+		}
+
+		// The retry is a requeue a second out. Advance fires it, and this
+		// time the write goes through.
+		d.Advance(time.Second)
+		if got := observedGeneration(t, client, "web"); got != 1 {
+			t.Fatalf("web has status.observedGeneration %d, want 1", got)
+		}
+		if !d.IsSteady() || d.HasPendingRequeues() {
+			t.Fatal("want steady with nothing left to retry")
+		}
+	})
+}
+
+// Two regions, us and eu, each its own cluster. Three Widgets are written to
+// eu, and then eu drops off the network before their watch events reach the
+// controller. While it is cut off, requests to eu fail and its events stay
+// in DSK. us carries on. When the partition heals, the next Tick delivers
+// eu's events in the order they were written.
+func TestExample_Partition(t *testing.T) {
+	d := dsk.New(t)
+	us := newClient(t, d, dsk.InCluster("us"))
+	eu := newClient(t, d, dsk.InCluster("eu"))
+	usQueue := queueNewWidgets(t, d, us)
+	euQueue := queueNewWidgets(t, d, eu)
+
+	for _, name := range []string{"a", "b", "c"} {
+		create(t, eu, widget.GVR, newWidget(name, 1))
+	}
+	partition := d.Partition("eu")
+
+	_, err := eu.Resource(widget.GVR).Namespace("default").Get(t.Context(), "a", metav1.GetOptions{})
+	if !utilnet.IsConnectionRefused(err) {
+		t.Fatalf("Get from eu: got %v, want connection refused", err)
+	}
+	create(t, us, widget.GVR, newWidget("web", 1))
+	d.Tick()
+	// us carries on; eu's events wait in DSK.
+	if got, want := takeAll(usQueue), []string{"web"}; !slices.Equal(got, want) {
+		t.Fatalf("queued %v from us, want %v", got, want)
+	}
+	if euQueue.Len() != 0 {
+		t.Fatalf("queued %d Widgets from eu while it was cut off", euQueue.Len())
+	}
+
+	d.RemoveFault(partition)
+	d.Tick()
+	if got, want := takeAll(euQueue), []string{"a", "b", "c"}; !slices.Equal(got, want) {
+		t.Fatalf("after healing, queued %v from eu, want %v", got, want)
+	}
+}
+
 var configMapsGVR = corev1.SchemeGroupVersion.WithResource("configmaps")
 
 // startController runs a controller that calls reconcile for each Widget's
@@ -197,7 +276,7 @@ func startController(t *testing.T, d *dsk.DSK, client dynamic.Interface, reconci
 }
 
 // newClient returns a fake cluster of Widgets and ConfigMaps, wrapped by d.
-func newClient(t *testing.T, d *dsk.DSK) dynamic.Interface {
+func newClient(t *testing.T, d *dsk.DSK, opts ...dsk.ClientOption) dynamic.Interface {
 	t.Helper()
 	// The fake's object tracker does not speak the watch-list protocol.
 	t.Setenv("KUBE_FEATURE_WatchListClient", "false")
@@ -208,7 +287,65 @@ func newClient(t *testing.T, d *dsk.DSK) dynamic.Interface {
 	if err := widget.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	return d.Dynamic(fake.NewClient(scheme, fake.WithAPIServerSemantics()))
+	return d.Dynamic(fake.NewClient(scheme, fake.WithAPIServerSemantics()), opts...)
+}
+
+// queueNewWidgets returns a queue that a cache on client adds the name of
+// each new Widget to. Nothing drains it: the test takes the names.
+func queueNewWidgets(t *testing.T, d *dsk.DSK, client dynamic.Interface) workqueue.TypedRateLimitingInterface[string] {
+	t.Helper()
+	set := informers.NewSet(informers.WithInformerWrapper(d.WrapInformer))
+	widgets := set.Watch[*widget.Widget](informers.NewCluster(client), widget.GVR)
+	q := d.NewRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string](), workqueue.TypedRateLimitingQueueConfig[string]{})
+	t.Cleanup(func() {
+		q.ShutDown()
+		widgets.Close()
+	})
+	if err := addHandler(widgets, cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) { q.Add(obj.(*widget.Widget).Name) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !widgets.WaitForSync(t.Context()) {
+		t.Fatal("widgets did not sync")
+	}
+	return q
+}
+
+// takeAll takes every item in q, in queue order.
+func takeAll(q workqueue.TypedRateLimitingInterface[string]) []string {
+	var items []string
+	for q.Len() > 0 {
+		item, _ := q.Get()
+		q.Done(item)
+		items = append(items, item)
+	}
+	return items
+}
+
+// markObserved records on name's status the generation the controller has
+// seen, with a live read and a status update.
+func markObserved(t *testing.T, client dynamic.Interface, name string) error {
+	widgets := client.Resource(widget.GVR).Namespace("default")
+	u, err := widgets.Get(t.Context(), name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if err := unstructured.SetNestedField(u.Object, u.GetGeneration(), "status", "observedGeneration"); err != nil {
+		return err
+	}
+	_, err = widgets.UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
+	return err
+}
+
+func observedGeneration(t *testing.T, client dynamic.Interface, name string) int64 {
+	t.Helper()
+	u, err := client.Resource(widget.GVR).Namespace("default").Get(t.Context(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := unstructured.NestedInt64(u.Object, "status", "observedGeneration")
+	return got
 }
 
 // startSettingsController runs a controller that gives each Widget a

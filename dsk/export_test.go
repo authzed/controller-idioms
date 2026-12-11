@@ -36,7 +36,10 @@ func ExportTrackedHandler(h cache.ResourceEventHandler, e *engine) cache.Resourc
 func ExportInFlightHandlers(e *engine) *int64 { return &e.inFlightHandlers }
 func ExportPendingCalls(e *engine) *int64     { return &e.pendingCalls }
 
-var GVRFromPath = gvrFromPath
+var (
+	GVRFromPath        = gvrFromPath
+	ObjectNameFromPath = objectNameFromPath
+)
 
 // ExportAfterCloseWindow sets a hook that runs in every flush after the queue
 // windows close and before flush waits for the queues.

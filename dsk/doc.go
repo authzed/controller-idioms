@@ -17,8 +17,11 @@
 // handlers of an informers.Set. TestExample_Advance runs a controller that
 // requeues every five minutes inside a testing/synctest bubble: NextRequeue
 // reports the first requeue, and Advance runs twelve minutes of virtual time
-// at once, with each pass at its deadline. The package README walks through
-// them.
+// at once, with each pass at its deadline. TestExample_InjectFault fails a
+// status write once with InjectFault, and the controller retries and
+// converges. TestExample_Partition cuts one of two named clusters off with
+// Partition: its requests fail and its events are held, then delivered in
+// order after RemoveFault. The package README walks through them.
 //
 // All DSK types and functions are only available when compiled with -tags dsk.
 // Importing this package without the build tag produces a build error because
@@ -28,11 +31,12 @@
 // # Known limits
 //
 //   - Tick credits each delivered event to the handlers registered for its
-//     watch's key: GVR, namespace and label selector. Two live watches with
-//     the same key (two informer factories with the same tweak, or a raw Watch
-//     beside an informer with the same selector) credit those handlers twice
-//     per write, and Tick may wait for handler calls that never come. DSK logs
-//     when this happens. An informers.Set shares one watch between Watch calls
+//     watch's key: cluster (see InCluster), GVR, namespace and label
+//     selector. Two live watches on one cluster with the same key (two
+//     informer factories with the same tweak, or a raw Watch beside an
+//     informer with the same selector) credit those handlers twice per write,
+//     and Tick may wait for handler calls that never come. DSK logs when this
+//     happens. An informers.Set shares one watch between Watch calls
 //     only when their cluster, GVR, namespace, selector.String(), resync
 //     period and type parameter K all match. Two Watch calls on one GVR that
 //     differ in K or resync, or whose selectors are equal but print

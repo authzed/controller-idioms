@@ -36,7 +36,7 @@ type reactable interface {
 // fake. Every write, Apply included (fakes send it as an ApplyPatchType
 // patch), reaches the write observer, which hands it on to the fake's own
 // reactors.
-func installReactors(ctx context.Context, fake reactable, e *engine, tb TB, cluster string) {
+func installReactors(ctx context.Context, fake reactable, e *engine, fs *faultSet, tb TB, cluster string) {
 	tracker := fake.Tracker()
 	// kinds maps a resource to the kind its list actions carry, so a selector
 	// watch can list the tracker for its initial members.
@@ -51,6 +51,10 @@ func installReactors(ctx context.Context, fake reactable, e *engine, tb TB, clus
 		}
 		gvr := wa.GetResource()
 		ns := wa.GetNamespace()
+		// name is always "" for watch calls; OnName() selectors will not match watch faults.
+		if err := fs.apply(ctx, cluster, "watch", gvr, ns, "", ""); err != nil {
+			return true, nil, err
+		}
 		// Pass through ListOptions so the tracker can handle sendInitialEvents
 		// (watchList protocol). Without this, the reflector's watchList never
 		// receives the required BOOKMARK and the informer cache never syncs.
@@ -87,10 +91,10 @@ func installReactors(ctx context.Context, fake reactable, e *engine, tb TB, clus
 		return true, interceptWatch(ctx, upstream, replayed, e, cluster, gvr, ns, f, tb), nil
 	})
 
-	// Write observer: answers the action with the reactors the fake had
-	// before this one (so its own apply, patch and apiserver handling still
-	// run), and records the returned RV so Tick and Buffer can wait for the
-	// event.
+	// Write observer: runs the faults, then answers the action with the
+	// reactors the fake had before this one (so its own apply, patch and
+	// apiserver handling still run), and records the returned RV so Tick and
+	// Buffer can wait for the event.
 	//
 	// preExpectWrite is called BEFORE the write to avoid a race between
 	// event arrival in drainUpstream and the subsequent settleExpect/cancelPreExpect call.
@@ -105,8 +109,12 @@ func installReactors(ctx context.Context, fake reactable, e *engine, tb TB, clus
 		verb := action.GetVerb()
 		gvr := action.GetResource()
 		ns := action.GetNamespace()
+		name := actionName(action)
 		if la, ok := action.(k8stesting.ListActionImpl); ok {
 			kinds.Store(gvr, la.GetKind())
+		}
+		if err := fs.apply(ctx, cluster, verb, gvr, ns, name, action.GetSubresource()); err != nil {
+			return true, nil, err
 		}
 		// Pre-increment pendingAnyEvent before the write so that the drain
 		// goroutine cannot decrement before settleExpect/cancelPreExpect runs.

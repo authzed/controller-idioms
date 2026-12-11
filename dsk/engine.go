@@ -73,9 +73,8 @@ type pendingEvent struct {
 }
 
 // gvrNSKey identifies a watch or handler registration by cluster, GVR and
-// namespace. cluster names the cluster the client talks to, so that clients
-// of two clusters keep their watches apart; every client DSK wraps is in
-// cluster "". ns == "" means the watch covers all namespaces (cluster-scoped or
+// namespace. cluster is the name a client was given with InCluster, "" when
+// none. ns == "" means the watch covers all namespaces (cluster-scoped or
 // all-namespace).
 type gvrNSKey struct {
 	cluster string
@@ -131,15 +130,16 @@ type engine struct {
 	pendingCond      *sync.Cond
 	buffer           []pendingEvent
 	queues           []tickableQueue
-	watchEntries     []watchEntry       // active drain goroutines with their label selectors
-	pendingRVs       map[clusterRV]int  // (cluster, RV) → remaining event arrivals expected
-	pendingAnyEvent  map[clusterGVR]int // (cluster, GVR) → events expected (RV-agnostic)
-	inFlightHandlers int64              // accessed atomically; counts in-progress AddEventHandler callbacks
-	handlerEntries   []*handlerEntry    // AddEventHandler registrations with their label selectors
-	pendingCalls     int64              // accessed atomically; credited per expected handler call, debited on completion
-	nextEventID      uint64             // accessed atomically; monotonically increasing IDs for buffered events
-	early            map[clusterRV]int  // (cluster, RV) → events that arrived before settleExpect ran for that RV
-	writesInFlight   int                // writes between preExpectWrite (n>0) and settleExpect/cancelPreExpect
+	watchEntries     []watchEntry           // active drain goroutines with their label selectors
+	pendingRVs       map[clusterRV]int      // (cluster, RV) → remaining event arrivals expected
+	pendingAnyEvent  map[clusterGVR]int     // (cluster, GVR) → events expected (RV-agnostic)
+	inFlightHandlers int64                  // accessed atomically; counts in-progress AddEventHandler callbacks
+	handlerEntries   []*handlerEntry        // AddEventHandler registrations with their label selectors
+	pendingCalls     int64                  // accessed atomically; credited per expected handler call, debited on completion
+	nextEventID      uint64                 // accessed atomically; monotonically increasing IDs for buffered events
+	early            map[clusterRV]int      // (cluster, RV) → events that arrived before settleExpect ran for that RV
+	writesInFlight   int                    // writes between preExpectWrite (n>0) and settleExpect/cancelPreExpect
+	held             map[FaultHandle]string // partition fault → cluster whose events stay buffered
 	// lastDelivery closes when the latest flush's delivery goroutine has
 	// delivered its events. The next flush's goroutine waits for it, so a
 	// watch sees events in flush order. nil before the first delivery.
@@ -685,19 +685,20 @@ func (e *engine) broadcastIfIdle() {
 	}
 }
 
-// waitForBufferCount blocks until at least n events are in the buffer, or ctx
-// is cancelled, or the wait budget runs out. sync.Cond.Wait is durably
-// blocking for testing/synctest, so this is safe to call from within a
-// synctest bubble.
+// waitForBufferCount blocks until at least n events are in the buffer and not
+// held by a partition (the events Buffer returns), or ctx is cancelled, or
+// the wait budget runs out. sync.Cond.Wait is durably blocking for
+// testing/synctest, so this is safe to call from within a synctest bubble.
+// unhold and unholdAll broadcast, since healing can make held events count.
 func (e *engine) waitForBufferCount(ctx context.Context, n int) error {
 	wctx, cancel := e.budgetCtx(ctx)
 	defer cancel()
 	defer e.wakeOnCancel(wctx)()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for len(e.buffer) < n {
+	for e.deliverableLenLocked() < n {
 		if wctx.Err() != nil {
-			return e.budgetErr(ctx, fmt.Sprintf("%d buffered events", n), fmt.Sprintf("have %d", len(e.buffer)))
+			return e.budgetErr(ctx, fmt.Sprintf("%d deliverable events", n), fmt.Sprintf("have %d", e.deliverableLenLocked()))
 		}
 		e.pendingCond.Wait()
 	}
@@ -721,20 +722,72 @@ func (e *engine) waitForPendingRVs(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// deliverableLen returns the number of buffered events a Tick would deliver.
+// deliverableLen returns the number of buffered events a Tick would deliver:
+// events a partition holds are left out.
 func (e *engine) deliverableLen() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return len(e.buffer)
+	return e.deliverableLenLocked()
 }
 
-// snapshot returns a copy of the buffered events.
+func (e *engine) deliverableLenLocked() int {
+	n := 0
+	for _, pe := range e.buffer {
+		if !e.heldLocked(pe.cluster) {
+			n++
+		}
+	}
+	return n
+}
+
+// snapshot returns a copy of the buffered events that may be delivered:
+// events from a partitioned cluster stay buffered until it heals.
 func (e *engine) snapshot() []pendingEvent {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	out := make([]pendingEvent, len(e.buffer))
-	copy(out, e.buffer)
+	out := make([]pendingEvent, 0, len(e.buffer))
+	for _, pe := range e.buffer {
+		if !e.heldLocked(pe.cluster) {
+			out = append(out, pe)
+		}
+	}
 	return out
+}
+
+// hold stops delivery of cluster's events until unhold(h). Several holds may
+// name one cluster; it stays held while any of them remains.
+func (e *engine) hold(h FaultHandle, cluster string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.held == nil {
+		e.held = make(map[FaultHandle]string)
+	}
+	e.held[h] = cluster
+}
+
+// unhold ends hold h, if it is one; unholdAll ends every hold.
+func (e *engine) unhold(h FaultHandle) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.held, h)
+	e.pendingCond.Broadcast()
+}
+
+func (e *engine) unholdAll() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	clear(e.held)
+	e.pendingCond.Broadcast()
+}
+
+// heldLocked reports whether cluster is held. Caller holds e.mu.
+func (e *engine) heldLocked(cluster string) bool {
+	for _, c := range e.held {
+		if c == cluster {
+			return true
+		}
+	}
+	return false
 }
 
 // removeFromBuffer removes the given events from the buffer by identity.
@@ -937,7 +990,7 @@ func (e *engine) waitForQueuesIdle(ctx context.Context) error {
 func (e *engine) isSteady() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if len(e.buffer) > 0 {
+	if e.deliverableLenLocked() > 0 {
 		return false
 	}
 	// An event a write owes has not arrived yet: it will need delivering.
@@ -957,8 +1010,8 @@ func (e *engine) unsteadiness() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	busy := describeQueues(e.queues, func(q tickableQueue) bool { return !q.isIdle() })
-	return fmt.Sprintf("buffered=%d pendingRVs=%v pendingAnyEvent=%v busy queues=%s",
-		len(e.buffer), e.pendingRVs, e.pendingAnyEvent, busy)
+	return fmt.Sprintf("deliverable=%d pendingRVs=%v pendingAnyEvent=%v busy queues=%s",
+		e.deliverableLenLocked(), e.pendingRVs, e.pendingAnyEvent, busy)
 }
 
 // pendingRequeues merges the delayed-requeue status of all registered queues.

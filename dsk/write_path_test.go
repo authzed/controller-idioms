@@ -460,3 +460,18 @@ func TestBuffer_CrossWatchOrderFollowsRV(t *testing.T) {
 		d.Tick()
 	})
 }
+
+func TestDynamic_FaultedWriteDoesNotHang(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := dsk.New(t)
+		client := d.Dynamic(fake.NewClient(clientgoscheme.Scheme))
+		openWatch(t, client)
+		boom := errors.New("boom")
+		d.InjectFault(dsk.ErrorFault(boom).OnVerb("create"))
+		_, err := client.Resource(writePathCmGVR).Namespace("default").Create(t.Context(), testConfigMap("cm1"), metav1.CreateOptions{})
+		if !errors.Is(err, boom) {
+			t.Fatalf("want fault error, got %v", err)
+		}
+		d.Tick()
+	})
+}
