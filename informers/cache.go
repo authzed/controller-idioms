@@ -25,24 +25,29 @@ type Cache[K Object] struct {
 	// parts are the memoized entries this Cache reads, one per watched
 	// namespace (a single part, namespace "", for all namespaces). Each
 	// part's release performs whatever bookkeeping Close needs beyond
-	// removing this Cache's event registrations: it decrements the memoized
-	// entry's refcount (and, at zero, stops the informer and removes the
-	// entry from the Set).
+	// removing this Cache's event registrations: for a Cache obtained from
+	// Watch it decrements the memoized entry's refcount (and, at zero,
+	// stops the informer and removes the entry from the Set). A Cache
+	// obtained from an adapter over an informer this package does not own
+	// (see FromRegistry) does not participate in any Set's memoization, so
+	// release is a no-op there: closing it never stops the informer.
 	parts []part
 
-	// selector is the label selector the Watch was scoped by, or nil if
-	// unknown, in which case Covers checks no selector.
+	// selector is the label selector the Watch was scoped by, or nil for a
+	// Cache obtained from FromRegistry, whose source's filter is unknown.
 	selector labels.Selector
 
 	// set is the Set this Cache's entry is memoized in, or nil for a Cache
-	// whose entry is not owned by any Set. AddIndex locks set's mutex before
-	// touching entry.indexNames when set is non-nil, matching the locking
-	// addMissingIndexers requires.
+	// obtained from FromRegistry, whose entry is not owned by any Set.
+	// AddIndex locks set's mutex before touching entry.indexNames when set
+	// is non-nil, matching the locking addMissingIndexers requires.
 	set *Set
 
 	// convert turns a store entry into K. For a Cache obtained from Watch
 	// it is an identity assertion, since the store already holds typed
-	// entries (see transformFunc).
+	// entries (see transformFunc). A Cache obtained from an adapter over
+	// an untyped source (see FromRegistry) installs a converting function
+	// here instead, so the read path is otherwise unchanged.
 	convert func(any) (K, error)
 
 	// closeOnce guards Close, so a Cache closed more than once decrements
@@ -133,7 +138,8 @@ func (c *Cache[K]) partFor(namespace string) (part, bool) {
 }
 
 // Covers reports whether obj is in this Cache's scope: in a namespace it
-// watches and, for a Watch scoped WithSelector, matching that selector.
+// watches and, for a Watch scoped WithSelector, matching that selector. A
+// Cache from FromRegistry checks no selector: its source's filter is unknown.
 func (c *Cache[K]) Covers(obj metav1.Object) bool {
 	if _, ok := c.partFor(obj.GetNamespace()); !ok {
 		return false

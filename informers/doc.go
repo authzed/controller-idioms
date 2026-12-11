@@ -82,6 +82,15 @@
 // NewSet, as it would get running in a process of its own, opens its own
 // informers instead.
 //
+// # Moving from typed.Registry
+//
+// FromRegistry reads an informer a v1 typed.Registry already runs as a
+// *Cache[K], so code can use the Cache API before its controller moves its
+// informers to a Set (ExampleFromRegistry). The registry keeps owning the
+// informer: the Cache is not added to any Set, and closing it removes only
+// its own event handlers. Its store holds unstructured objects, so the Cache
+// converts to K on each read rather than once per event.
+//
 // # Introspection
 //
 // Set.Watches returns a point-in-time snapshot of every watch currently

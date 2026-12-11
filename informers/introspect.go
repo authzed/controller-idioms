@@ -28,6 +28,9 @@ type WatchInfo struct {
 // memoized in s: one WatchInfo per distinct (cluster, gvr, namespace,
 // selector, resync, type) tuple with at least one open Cache.
 //
+// Caches obtained from FromRegistry never appear here: they adapt an
+// informer this package does not own and are never added to a Set.
+//
 // The snapshot, including each entry's Synced, is taken under s's mutex,
 // so it is consistent with itself but may be stale as soon as it returns.
 func (s *Set) Watches() []WatchInfo {
