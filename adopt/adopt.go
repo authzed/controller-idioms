@@ -1,4 +1,10 @@
-// Package adopt implements a generic adoption handler for use in controllers.
+// Package adopt lets a controller watch objects it did not create, such as a
+// user's Secret that its object references, through the same label-filtered
+// watch as the objects it manages.
+//
+// In a state pipeline, Adopt labels the referenced object so the watch sees
+// it, records the owner on it, and lets go of objects the owner no longer
+// references. Example shows a Widget adopting a Secret.
 //
 // Adoption is used when the controller needs to make use of some existing
 // resource in a cluster, generally when a reference to an object is placed in
@@ -7,7 +13,7 @@
 // Adoption happens in two phases:
 //
 //  1. Labelling - the resource is labelled as managed by the controller. This
-//     is primarily so that the controller an open a label-filtered watch against
+//     is primarily so that the controller can open a label-filtered watch against
 //     the cluster instead of watching all objects, which keeps the cache small
 //     and avoids unwanted data (i.e. watching all secrets).
 //  2. Owner Annotation - the resource is annotated as owned by one or more
@@ -18,6 +24,11 @@
 // There are additional utilities for cleaning up old ownership labels and
 // annotations and for constructing or consuming index and cache keys for
 // adopted objects.
+//
+// Both handler-based (AdoptionHandler) and state-based (Visible, Own, Prune,
+// Adopt) APIs are provided. The state-based APIs take a *resource.Resource,
+// whose Conventions supply the label, annotation and field managers, instead
+// of hand-written apply, exists and index callbacks.
 package adopt
 
 import (
