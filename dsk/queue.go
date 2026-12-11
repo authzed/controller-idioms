@@ -20,22 +20,45 @@ type tickableQueue interface {
 	doneCh() <-chan struct{}
 	isIdle() bool
 	waitForIdle(ctx context.Context) error
+	pendingRequeues() requeueStatus
 	// describe names the queue and lists the items it owes work, for the
 	// message when a wait runs out of budget.
 	describe() string
 }
 
-// requeueTracker records the AddAfter requeues of a wrapped queue that sit in
-// the delaying queue's heap, where Len() cannot see them. It is guarded by the
-// owning tracker's mu.
+// requeueStatus summarises the delayed requeues a queue is holding.
+type requeueStatus struct {
+	pending   bool      // any AddAfter (d > 0) or AddRateLimited requeue not yet dequeued
+	hasNext   bool      // next is set: at least one pending requeue has a known deadline
+	next      time.Time // earliest known deadline
+	hasFuture bool      // future is set: at least one known deadline is after now
+	future    time.Time // earliest known deadline after now
+}
+
+func (s requeueStatus) merge(o requeueStatus) requeueStatus {
+	s.pending = s.pending || o.pending
+	if o.hasNext && (!s.hasNext || o.next.Before(s.next)) {
+		s.hasNext, s.next = true, o.next
+	}
+	if o.hasFuture && (!s.hasFuture || o.future.Before(s.future)) {
+		s.hasFuture, s.future = true, o.future
+	}
+	return s
+}
+
+// requeueTracker records delayed requeues that sit in the delaying queue's
+// heap, where Len() cannot see them. It is guarded by the owning tracker's mu.
 type requeueTracker[T comparable] struct {
 	// after holds the requeue deadline per item. The delaying queue keeps only
 	// the earliest deadline for an item that is already waiting, so this does too.
 	after map[T]time.Time
+	// rateLimited holds AddRateLimited items whose delay DSK cannot see: the
+	// rate limiter of a queue passed to WrapQueue or WrapTypedQueue.
+	rateLimited map[T]struct{}
 }
 
 func newRequeueTracker[T comparable]() requeueTracker[T] {
-	return requeueTracker[T]{after: make(map[T]time.Time)}
+	return requeueTracker[T]{after: make(map[T]time.Time), rateLimited: make(map[T]struct{})}
 }
 
 func (r *requeueTracker[T]) addAfter(item T, d time.Duration) {
@@ -51,12 +74,18 @@ func (r *requeueTracker[T]) addAfter(item T, d time.Duration) {
 	r.after[item] = deadline
 }
 
-// got records that item was dequeued. A requeue is resolved only once its
-// deadline has passed, since an earlier Get came from another Add.
+func (r *requeueTracker[T]) addRateLimited(item T) {
+	r.rateLimited[item] = struct{}{}
+}
+
+// got records that item was dequeued. A deadline-tracked requeue is resolved
+// only once its deadline has passed, since an earlier Get came from another Add.
+// A rate-limited requeue is resolved by the next Get of the item.
 func (r *requeueTracker[T]) got(item T) {
 	if deadline, ok := r.after[item]; ok && !time.Now().Before(deadline) {
 		delete(r.after, item)
 	}
+	delete(r.rateLimited, item)
 }
 
 // due reports whether a requeue deadline has passed for an item that has not
@@ -75,6 +104,21 @@ func (r *requeueTracker[T]) due() bool {
 
 func (r *requeueTracker[T]) clear() {
 	clear(r.after)
+	clear(r.rateLimited)
+}
+
+func (r *requeueTracker[T]) status() requeueStatus {
+	now := time.Now()
+	s := requeueStatus{pending: len(r.after)+len(r.rateLimited) > 0}
+	for _, deadline := range r.after {
+		if !s.hasNext || deadline.Before(s.next) {
+			s.hasNext, s.next = true, deadline
+		}
+		if deadline.After(now) && (!s.hasFuture || deadline.Before(s.future)) {
+			s.hasFuture, s.future = true, deadline
+		}
+	}
+	return s
 }
 
 // QueueOption configures a queue registered with DSK.
@@ -84,8 +128,8 @@ type queueOptions struct {
 	drained bool
 }
 
-// Drained declares that worker goroutines drain the queue. Tick, Flush and
-// TickUntilSteady then wait for every queued item to be
+// Drained declares that worker goroutines drain the queue. Tick, Flush,
+// TickUntilSteady and Advance then wait for every queued item to be
 // reconciled, even when a worker has not yet reached its first Get.
 //
 // Without Drained, DSK infers a worker from a goroutine parked in Get, holding
@@ -236,11 +280,17 @@ func (t *queueTracker[T]) busyLocked() bool {
 }
 
 // isIdle reports whether the queue owes no work. Items still in the delay heap
-// before their deadline do not count.
+// before their deadline do not count; pendingRequeues reports them.
 func (t *queueTracker[T]) isIdle() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return !t.busyLocked()
+}
+
+func (t *queueTracker[T]) pendingRequeues() requeueStatus {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.requeues.status()
 }
 
 func (t *queueTracker[T]) describe() string {
@@ -293,6 +343,15 @@ func (t *queueTracker[T]) recordDeadline(item T, d time.Duration) {
 	defer t.mu.Unlock()
 	if !t.shutDown {
 		t.requeues.addAfter(item, d)
+	}
+}
+
+// recordRateLimited records an AddRateLimited whose delay DSK cannot see.
+func (t *queueTracker[T]) recordRateLimited(item T) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.shutDown {
+		t.requeues.addRateLimited(item)
 	}
 }
 
@@ -361,7 +420,7 @@ func (t *queueTracker[T]) recordShutDown() {
 // dequeued does not block, so TickUntilSteady still exhausts its tick budget
 // for a controller that never drains its queue.
 //
-// Called by TickUntilSteady after each tick, not by Flush, so a
+// Called by TickUntilSteady and Advance after each tick, not by Flush, so a
 // test can drain a queue by hand after Tick returns.
 func (t *queueTracker[T]) waitForIdle(ctx context.Context) error {
 	stopCh := make(chan struct{})
@@ -427,6 +486,13 @@ func newWrappedQueue[T comparable](q workqueue.TypedRateLimitingInterface[T], op
 func (w *wrappedQueue[T]) Add(item T) {
 	w.recordAdd(item)
 	w.TypedRateLimitingInterface.Add(item)
+}
+
+// AddRateLimited is recorded as a pending requeue until the item is next
+// dequeued. Its delay comes from the rate limiter, which DSK cannot see here.
+func (w *wrappedQueue[T]) AddRateLimited(item T) {
+	w.recordRateLimited(item)
+	w.TypedRateLimitingInterface.AddRateLimited(item)
 }
 
 // AddAfter with a positive duration is recorded as a pending requeue with its
@@ -498,6 +564,32 @@ func (b *baseQueue[T]) ShutDownWithDrain() {
 	b.t.recordShutDown()
 }
 
+// deadlineLimiter reports each AddRateLimited delay to the tracker, so a
+// rate-limited requeue has a deadline that NextRequeue can see.
+type deadlineLimiter[T comparable] struct {
+	workqueue.TypedRateLimiter[T]
+	t *queueTracker[T]
+}
+
+func (l *deadlineLimiter[T]) When(item T) time.Duration {
+	d := l.TypedRateLimiter.When(item)
+	l.t.recordDeadline(item, d)
+	return d
+}
+
+// requeueQueue is the top of a queue built by NewRateLimitingQueue. It records
+// AddAfter deadlines for HasPendingRequeues and NextRequeue; the base queue
+// records everything else.
+type requeueQueue[T comparable] struct {
+	workqueue.TypedRateLimitingInterface[T]
+	t *queueTracker[T]
+}
+
+func (r *requeueQueue[T]) AddAfter(item T, duration time.Duration) {
+	r.t.recordDeadline(item, duration)
+	r.TypedRateLimitingInterface.AddAfter(item, duration)
+}
+
 // newRateLimitingQueue builds the queue stack for DSK.NewRateLimitingQueue.
 // cfg.DelayingQueue and cfg.Clock must be nil.
 func newRateLimitingQueue[T comparable](rl workqueue.TypedRateLimiter[T], cfg workqueue.TypedRateLimitingQueueConfig[T], opts []QueueOption) (workqueue.TypedRateLimitingInterface[T], *queueTracker[T]) {
@@ -515,10 +607,10 @@ func newRateLimitingQueue[T comparable](rl workqueue.TypedRateLimiter[T], cfg wo
 		MetricsProvider: cfg.MetricsProvider,
 		Queue:           base,
 	})
-	q := workqueue.NewTypedRateLimitingQueueWithConfig(rl, workqueue.TypedRateLimitingQueueConfig[T]{
+	q := workqueue.NewTypedRateLimitingQueueWithConfig[T](&deadlineLimiter[T]{TypedRateLimiter: rl, t: t}, workqueue.TypedRateLimitingQueueConfig[T]{
 		Name:            cfg.Name,
 		MetricsProvider: cfg.MetricsProvider,
 		DelayingQueue:   delaying,
 	})
-	return q, t
+	return &requeueQueue[T]{TypedRateLimitingInterface: q, t: t}, t
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"testing/synctest"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -222,7 +223,7 @@ func (d *DSK) TypedFromConfig(cfg *rest.Config) (kubernetes.Interface, error) {
 //
 // DSK builds the base queue, the delaying queue and the rate-limiting queue
 // itself, so it sees every item enter the queue, including requeues that come
-// due. A wrapped queue misses those.
+// due, and the delay of each AddRateLimited. A wrapped queue misses both.
 //
 // cfg.DelayingQueue and cfg.Clock must be nil: DSK builds the delaying queue,
 // and its requeue deadlines use the time package clock (the bubble's clock
@@ -243,8 +244,9 @@ func (d *DSK) NewRateLimitingQueue[T comparable](rl workqueue.TypedRateLimiter[T
 // The returned queue is a drop-in replacement for the original.
 // Register all controller queues before calling Tick or Flush.
 //
-// A wrapped queue cannot see the moment an AddRateLimited requeue enters the
-// queue. Use NewRateLimitingQueue where the test can build the queue.
+// A wrapped queue cannot see the delay of an AddRateLimited requeue, or the
+// moment that requeue enters the queue. Use NewRateLimitingQueue where the
+// test can build the queue.
 func (d *DSK) WrapQueue(q workqueue.RateLimitingInterface, opts ...QueueOption) workqueue.RateLimitingInterface { //nolint:staticcheck // WrapQueue is for controllers still on the untyped queue
 	wq := newWrappedQueue[any](q, opts...)
 	d.engine.registerQueue(wq.queueTracker)
@@ -515,7 +517,174 @@ func (d *DSK) TickUntilSteady(n int) {
 // IsSteady does not count delayed requeues that are not yet due: items
 // requeued via AddAfter with a positive duration, or via AddRateLimited, wait
 // in the delaying queue's heap where queue.Len() cannot see them. A controller
-// can be steady now and still have a requeue due later.
+// can be steady now and still have a requeue due later. Use HasPendingRequeues
+// to tell the two apart, and Advance to move virtual time forward so the
+// requeue surfaces.
 func (d *DSK) IsSteady() bool {
 	return d.engine.isSteady()
+}
+
+// HasPendingRequeues reports whether any registered queue holds a delayed
+// requeue that has not yet been dequeued: an AddAfter with a positive
+// duration, or an AddRateLimited. Together with IsSteady it separates "steady"
+// (IsSteady and !HasPendingRequeues) from "steady until a requeue fires"
+// (IsSteady and HasPendingRequeues).
+//
+// A requeue with a known deadline is pending until its item is dequeued at or
+// after that deadline. AddAfter always has one; AddRateLimited has one on a
+// queue built by NewRateLimitingQueue. On a wrapped queue, an AddRateLimited
+// requeue is pending until its item is next dequeued, because DSK cannot see
+// the delay that the rate limiter picks. ShutDown clears all pending requeues
+// for that queue.
+func (d *DSK) HasPendingRequeues() bool {
+	return d.engine.pendingRequeues().pending
+}
+
+// NextRequeue returns the time until the earliest requeue with a known
+// deadline fires, measured on the current clock (the bubble's clock inside a
+// testing/synctest bubble). ok is false when no requeue with a known
+// deadline is pending.
+// The duration is zero if the deadline has already passed.
+//
+// AddRateLimited requeues on a wrapped queue have no deadline that DSK can
+// see, so they are not counted here; use NewRateLimitingQueue to count them.
+// If HasPendingRequeues is true but NextRequeue returns false, call Advance
+// with a duration that covers the rate limiter's delay.
+//
+// Pair it with Advance to move exactly to the next requeue:
+//
+//	if dur, ok := d.NextRequeue(); ok {
+//		d.Advance(dur)
+//	}
+func (d *DSK) NextRequeue() (time.Duration, bool) {
+	s := d.engine.pendingRequeues()
+	if !s.hasNext {
+		return 0, false
+	}
+	return max(time.Until(s.next), 0), true
+}
+
+// Advance moves virtual time forward by dur, stopping to settle the
+// controllers at each requeue deadline on the way. It must be called from
+// inside a testing/synctest bubble, and calls tb.Fatal otherwise.
+//
+// To settle, Advance ticks and waits for the queues to go idle, as one
+// TickUntilSteady step does, and repeats until no watch event is buffered.
+// The watch events of every reconcile are then delivered, and every reconcile
+// has finished, including one that sleeps, provided it finishes within the
+// wait budget (see WithWaitBudget); otherwise Advance calls tb.Fatal. After
+// 100 rounds with events still buffered (a controller that writes on every
+// event, forever) Advance calls tb.Fatal.
+//
+// Advance settles first. Then, while a known requeue deadline falls before
+// the end of dur, it sleeps to that deadline with synctest.Sleep and settles.
+// Then it sleeps to the end of dur and settles once more. The end is fixed
+// when Advance starts, so virtual time that passes while settling counts
+// against dur: Advance returns exactly dur after it started, unless a settle
+// itself runs past that point. synctest.Sleep moves
+// the bubble's clock, fires the timers that are due (including delayed
+// requeues), and waits until every other goroutine in the bubble is durably
+// blocked; controllers dequeue and reconcile the surfaced items during that
+// wait. Because Advance settles at each deadline, each requeued reconcile
+// reads a cache that holds the writes of the reconciles before it.
+//
+// Advance stops only at deadlines that DSK can see (see NextRequeue). An
+// AddRateLimited requeue on a wrapped queue, or a timer the controller sets
+// itself, fires during the sleep to the next stop, and its reconcile sees the
+// cache as of the last settle. Call TickUntilSteady afterwards if the
+// controller needs more ticks to settle.
+//
+// Bubble requirements:
+//   - Call New with the bubble's t, inside synctest.Test. DSK's watch drain
+//     goroutines select on tb.Context().Done(); a context from outside the
+//     bubble is never durably blocking, and Advance would never return. (New
+//     with an outer t is fine for Tick, Flush and WaitForEvents, but not here.)
+//   - Create the work queues and start the controllers inside the bubble, so
+//     their timers use the bubble's clock.
+//   - Every goroutine in the bubble must eventually block durably. Network I/O
+//     is not durably blocking, so Advance does not work with DynamicFromConfig
+//     or TypedFromConfig while a watch is open. Use fake clients.
+func (d *DSK) Advance(dur time.Duration) {
+	d.helperTB().Helper()
+	if dur < 0 {
+		d.tb.Fatalf("dsk: Advance requires dur >= 0, got %v", dur)
+		return
+	}
+	if !inBubble() {
+		d.tb.Fatal("dsk: Advance must be called inside a testing/synctest bubble")
+		return
+	}
+	// Measure against a fixed end, so virtual time that passes while
+	// settling (a reconcile that sleeps) counts against dur.
+	end := time.Now().Add(dur)
+	if !d.settle() {
+		return
+	}
+	for {
+		remaining := max(time.Until(end), 0)
+		// Deadlines already passed are not stops: a requeue that is due and
+		// still undequeued after a settle has no worker to take it.
+		next, ok := d.nextFutureRequeue()
+		if !ok || next > remaining {
+			synctest.Sleep(remaining)
+			_ = d.settle() // settle has already called tb.Fatal on failure
+			return
+		}
+		synctest.Sleep(next)
+		if !d.settle() {
+			return
+		}
+	}
+}
+
+// advanceSettleRounds bounds the ticks of one Advance settle.
+const advanceSettleRounds = 100
+
+// settle ticks and waits for the queues to go idle until no watch event is
+// buffered. It reports false after calling tb.Fatal.
+func (d *DSK) settle() bool {
+	d.helperTB().Helper()
+	ctx := d.tb.Context()
+	for range advanceSettleRounds {
+		if err := d.tick(ctx); err != nil {
+			d.tb.Fatal(err)
+			return false
+		}
+		if err := d.engine.waitForQueuesIdle(ctx); err != nil {
+			d.tb.Fatal(err)
+			return false
+		}
+		if err := d.engine.waitForPendingRVs(ctx); err != nil {
+			d.tb.Fatal(err)
+			return false
+		}
+		if d.engine.deliverableLen() == 0 {
+			return true
+		}
+	}
+	d.tb.Fatalf("dsk: Advance: events still buffered after %d ticks", advanceSettleRounds)
+	return false
+}
+
+// nextFutureRequeue returns the time until the earliest known requeue
+// deadline that has not yet passed.
+func (d *DSK) nextFutureRequeue() (time.Duration, bool) {
+	s := d.engine.pendingRequeues()
+	if !s.hasFuture {
+		return 0, false
+	}
+	return time.Until(s.future), true
+}
+
+// inBubble reports whether the calling goroutine is in a testing/synctest
+// bubble. synctest.Wait panics outside a bubble; inside one it only waits for
+// the other goroutines to block, which Advance does next anyway.
+func inBubble() (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	synctest.Wait()
+	return true
 }
