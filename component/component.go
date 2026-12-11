@@ -1,6 +1,11 @@
 // Package component implements a common controller pattern: an object is
 // specified by a user, and another kube object needs to be created in response.
 //
+// Managed makes that object exist as one state.Step over a
+// resource.Resource: you describe the object, and Ensure applies it only when
+// its hash has changed and deletes the owner's other objects.
+// Example runs Ensure twice; the second pass writes nothing.
+//
 // `Component`specifies how to find these related objects in the cluster.
 //
 // `ContextHandler` is a handler.Handler implementation that can pick out
@@ -11,6 +16,11 @@
 // if it doesn't exist and updating it only if the calculated object has
 // changed. It also cleans up duplicate matching component objects by deleting
 // any that match the component selector but do not match the calculated object.
+//
+// Managed is the state-based counterpart to EnsureComponentByHash: it takes a
+// *resource.Resource instead of hand-rolled apply, delete and newObj
+// callbacks, and its Ensure, Load, Discard and Teardown are steps to compose
+// with the state package.
 package component
 
 import (
