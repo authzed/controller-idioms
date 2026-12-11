@@ -453,9 +453,10 @@ func (m *Managed[K, A]) Discard() state.NewStep {
 // finalizer, so the finalizer isn't removed until every object this Managed
 // created is gone:
 //
-//	state.Sequence(
+//	// cleanup is a *finalizer.Finalizer; Remove runs only once
+//	// Teardown finds nothing left.
+//	finalizer.Finalize(ctxObject, cleanup.Remove,
 //	    managed.Teardown(),
-//	    removeFinalizer, // runs only once Teardown finds nothing left
 //	)
 //
 // A list error (see List) requeues via RequeueErr and stops immediately --

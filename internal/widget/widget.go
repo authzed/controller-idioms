@@ -17,6 +17,9 @@ import (
 // GVR is the resource Widgets are served as.
 var GVR = schema.GroupVersionResource{Group: "example.authzed.com", Version: "v1", Resource: "widgets"}
 
+// GVK is the kind of a Widget.
+var GVK = GVR.GroupVersion().WithKind("Widget")
+
 // Widget is the object an example controller reconciles.
 type Widget struct {
 	metav1.TypeMeta   `json:",inline"`

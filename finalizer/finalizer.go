@@ -1,5 +1,10 @@
-// Package finalizer provides utilities for managing Kubernetes finalizers in
-// controller applications.
+// Package finalizer keeps an object from being deleted until a controller
+// has cleaned up after it, by adding a Kubernetes finalizer and removing it
+// once the cleanup is done.
+//
+// In a state pipeline, SetFinalizer adds the finalizer and Finalize runs the
+// teardown steps of a deleted object, then removes the finalizer. Example
+// shows both over one object's life.
 //
 // Finalizer adds and removes a finalizer with a server-side apply that
 // includes the uid of the object, so it cannot recreate a deleted object. Use
@@ -11,7 +16,7 @@
 //
 // The SetFinalizerHandler provides a handler that automatically adds
 // finalizers to objects that don't already have them, excluding objects
-// with deletion timestamps.
+// with deletion timestamps. SetFinalizer is the same for a state pipeline.
 package finalizer
 
 import (
