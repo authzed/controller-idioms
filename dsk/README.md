@@ -703,3 +703,25 @@ Notes:
 
 The package documentation ([doc.go](doc.go)) lists the full set of known
 limits.
+
+## Static analysis
+
+A `go` statement inside an event handler can call `queue.Add` after the
+handler returns. DSK counts a handler as finished when it returns, so it
+never sees that enqueue, and `Tick` can report a steady state too early. The
+[asynchandler](../analyzers/asynchandler) analyzer reports `go` statements in
+the handlers of `cache.ResourceEventHandlerFuncs`,
+`cache.ResourceEventHandlerDetailedFuncs`, and types that implement
+`cache.ResourceEventHandler`.
+
+Run it with `go vet`:
+
+```sh
+go build -o asynchandler ./analyzers/asynchandler/cmd/asynchandler
+go vet -vettool=./asynchandler ./...
+```
+
+It checks only function literals written in the handler fields, and the
+`OnAdd`, `OnUpdate` and `OnDelete` methods. It does not follow method values,
+handlers assigned later, or functions the handler calls. The analyzer's
+README lists what it flags and what it misses.
