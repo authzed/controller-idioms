@@ -1,0 +1,521 @@
+//go:build dsk
+
+package dsk
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
+)
+
+// TB is the subset of testing.TB that DSK requires. *testing.T, *testing.B,
+// and *rapid.T all satisfy it. The full testing.TB interface is intentionally
+// not required so that property-testing libraries whose T types implement only
+// a narrower set of methods (e.g. pgregory.net/rapid) work without adaptation.
+type TB interface {
+	Context() context.Context
+	Fatal(args ...any)
+	Fatalf(format string, args ...any)
+	Errorf(format string, args ...any)
+	Logf(format string, args ...any)
+}
+
+// logLivef logs through tb only while the test is live. testing cancels the
+// test's Context just before Cleanup, and Logf after the test completes is
+// illegal and races, so diagnostics from goroutines that can outlive the test
+// go through here.
+func logLivef(tb TB, format string, args ...any) {
+	if tb.Context().Err() == nil {
+		tb.Logf(format, args...)
+	}
+}
+
+// helperMarker is an optional extension of TB. *testing.T implements it;
+// rapid.T does not. DSK calls Helper() when available so that test failures
+// are attributed to the call site rather than inside DSK itself.
+type helperMarker interface {
+	Helper()
+}
+
+// PendingEvent pairs a watch.Event with its destination.
+// The dest, gvr, and id fields are unexported; callers access the event via the embedded watch.Event.
+// PendingEvent values from Buffer() are valid inputs to Flush().
+type PendingEvent struct {
+	watch.Event
+	dest    eventSink
+	cluster string
+	gvr     schema.GroupVersionResource
+	id      uint64
+}
+
+// DSK is the simulation coordinator. Create one per test scenario with New().
+type DSK struct {
+	tb     TB
+	engine *engine
+}
+
+// helperTB returns the underlying TB as a helperMarker, or a no-op one when
+// the TB has no Helper method. An exported DSK method that can fail starts
+// with d.helperTB().Helper(), which marks that method (not helperTB) as a
+// test helper, so failure output points to the caller of the DSK method
+// rather than inside DSK itself.
+func (d *DSK) helperTB() helperMarker {
+	if h, ok := d.tb.(helperMarker); ok {
+		return h
+	}
+	return noHelper{}
+}
+
+type noHelper struct{}
+
+func (noHelper) Helper() {}
+
+// New creates a new DSK instance bound to the given test.
+//
+// tb is required: DSK uses tb.Context() for lifecycle management and tb.Fatal
+// for error reporting, making the API error-free at the call site. This makes
+// DSK intentionally test-only; there is no production-use path.
+//
+// tb must implement the DSK TB interface: Context(), Fatal(), and Fatalf().
+// *testing.T, *testing.B, and *rapid.T (pgregory.net/rapid) all qualify.
+//
+// For controllers that cannot use WrapQueue (external or legacy code without
+// access to the workqueue), cooperative tick completion is not currently
+// supported. Use WrapQueue where possible; it is the only supported completion
+// mechanism.
+func New(tb TB, opts ...Option) *DSK {
+	// Initialize tb.Context() and eagerly access its Done channel before any
+	// testing/synctest bubble is entered. context.cancelCtx.Done() is lazily
+	// initialized: the first call creates the underlying chan struct{}. If this
+	// happens inside a synctest bubble, the channel becomes a "synctest channel"
+	// and the runtime panics when it is later closed by the test cleanup from
+	// outside the bubble. Calling Done() here ensures the channel is allocated
+	// on the real heap before the bubble starts.
+	_ = tb.Context().Done()
+	eng := newEngine()
+	eng.tb = tb
+	eng.budget = defaultWaitBudget
+	d := &DSK{
+		tb:     tb,
+		engine: eng,
+	}
+	for _, o := range opts {
+		o(d)
+	}
+	return d
+}
+
+// Option configures a DSK instance.
+type Option func(*DSK)
+
+// defaultWaitBudget is the wait budget of a DSK made without WithWaitBudget.
+const defaultWaitBudget = 10 * time.Minute
+
+// WithWaitBudget bounds each wait in DSK that can hang: for the watch events
+// that writes owe, for informer handlers, for a tick's reconciles, and for
+// queues to go idle. When a wait runs out of budget, DSK calls tb.Fatal with
+// a message that names what is owed. Inside a testing/synctest bubble the
+// budget is virtual time, so a wait that never completes fails at once rather
+// than spinning until go test's -timeout. The default is 10 minutes. A budget
+// of zero or less removes the bound.
+func WithWaitBudget(d time.Duration) Option {
+	return func(dsk *DSK) { dsk.engine.budget = d }
+}
+
+// Dynamic instruments a fake dynamic client so its watch events are buffered
+// until Flush is called, and returns it. Writes, Apply included, still run
+// through the fake's own reactors. For real HTTP clients use DynamicFromConfig.
+//
+// Dynamic captures the fake's reaction chain, as described at Typed.
+func (d *DSK) Dynamic(underlying dynamic.Interface) dynamic.Interface {
+	d.helperTB().Helper()
+	if r, ok := underlying.(reactable); ok {
+		installReactors(d.tb.Context(), r, d.engine, d.tb, "")
+		return underlying
+	}
+	d.tb.Fatalf("dsk: unsupported dynamic.Interface; for real clients use d.DynamicFromConfig(cfg)")
+	return nil
+}
+
+// WrapInformer wraps inf so DSK tracks its event handlers, registering them
+// under gvr, namespace and selector (nil or labels.Everything() match all).
+// It has the signature of informers.InformerWrapper: pass it to
+// informers.WithInformerWrapper so Tick and Flush wait for the handlers of
+// every cache an informers.Set builds. For an informer built another way,
+// call it directly on the informer before adding handlers.
+func (d *DSK) WrapInformer(_ dynamic.Interface, gvr schema.GroupVersionResource, namespace string, selector labels.Selector, inf cache.SharedIndexInformer) cache.SharedIndexInformer {
+	return wrapInformer(d.engine, "", gvr, namespace, selector, inf)
+}
+
+// DynamicFromConfig creates a dynamic client from cfg with DSK watch buffering
+// and write RV tracking. Use this for real Kubernetes clusters (envtest, kind).
+// For fake clients, use Dynamic(fake).
+func (d *DSK) DynamicFromConfig(cfg *rest.Config) (dynamic.Interface, error) {
+	cfgCopy := rest.CopyConfig(cfg)
+	cfgCopy.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return &dskTransport{underlying: rt, engine: d.engine, tb: d.tb}
+	})
+	return dynamic.NewForConfig(cfgCopy)
+}
+
+// Typed instruments a kubernetes.Interface for DSK watch buffering and write
+// RV tracking.
+//
+// For fake clients (satisfying the reactable interface, e.g. *k8sfake.Clientset),
+// a watch reactor and write observer are installed on the existing client.
+// The original value is returned with reactors installed. No wrapper is needed
+// because k8sfake.Clientset does not bypass reactors for Apply/ApplyStatus.
+//
+// Typed and Dynamic capture the fake's reaction chain. Add the fake's own
+// reactors before the call:
+//   - DSK copies the fake's reaction chain once, inside the call, and puts its
+//     own reactor in front. DSK's reactor records the watch events the write
+//     owes, and answers the action with the copied chain.
+//   - A reactor prepended after the call runs in front of DSK's. If it
+//     handles an action, DSK's write expectations do not run for that action.
+//     A watch reactor prepended after the call also bypasses DSK's watch
+//     interception.
+//   - A reactor appended after the call never runs: DSK's reactor answers
+//     every action except a watch, with an error if no reactor in the copied
+//     chain handles it.
+//
+// For real kubernetes clients, use TypedFromConfig instead.
+func (d *DSK) Typed(underlying kubernetes.Interface) kubernetes.Interface {
+	d.helperTB().Helper()
+	if r, ok := underlying.(reactable); ok {
+		installReactors(d.tb.Context(), r, d.engine, d.tb, "")
+		return underlying
+	}
+	d.tb.Fatalf("dsk: unsupported kubernetes.Interface; for real clients use d.TypedFromConfig(cfg)")
+	return nil
+}
+
+// TypedFromConfig creates a typed Kubernetes client from cfg with DSK watch
+// buffering and write RV tracking. Use this for real Kubernetes clusters
+// (envtest, kind). For fake clients, use Typed(fake).
+func (d *DSK) TypedFromConfig(cfg *rest.Config) (kubernetes.Interface, error) {
+	cfgCopy := rest.CopyConfig(cfg)
+	cfgCopy.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return &dskTransport{underlying: rt, engine: d.engine, tb: d.tb}
+	})
+	return kubernetes.NewForConfig(cfgCopy)
+}
+
+// NewRateLimitingQueue builds a rate-limiting work queue that DSK tracks
+// exactly. It is the DSK counterpart of
+// workqueue.NewTypedRateLimitingQueueWithConfig. Prefer it to WrapTypedQueue
+// when the controller's queue can be built by the test.
+//
+// DSK builds the base queue, the delaying queue and the rate-limiting queue
+// itself, so it sees every item enter the queue, including requeues that come
+// due. A wrapped queue misses those.
+//
+// cfg.DelayingQueue and cfg.Clock must be nil: DSK builds the delaying queue,
+// and its requeue deadlines use the time package clock (the bubble's clock
+// inside a testing/synctest bubble). Register all controller queues before
+// calling Tick or Flush.
+func (d *DSK) NewRateLimitingQueue[T comparable](rl workqueue.TypedRateLimiter[T], cfg workqueue.TypedRateLimitingQueueConfig[T], opts ...QueueOption) workqueue.TypedRateLimitingInterface[T] {
+	d.helperTB().Helper()
+	if cfg.DelayingQueue != nil || cfg.Clock != nil {
+		d.tb.Fatal("dsk: NewRateLimitingQueue requires cfg.DelayingQueue and cfg.Clock to be nil")
+		return nil
+	}
+	q, t := newRateLimitingQueue(rl, cfg, opts)
+	d.engine.registerQueue(t)
+	return q
+}
+
+// WrapQueue wraps a work queue for cooperative tick completion.
+// The returned queue is a drop-in replacement for the original.
+// Register all controller queues before calling Tick or Flush.
+//
+// A wrapped queue cannot see the moment an AddRateLimited requeue enters the
+// queue. Use NewRateLimitingQueue where the test can build the queue.
+func (d *DSK) WrapQueue(q workqueue.RateLimitingInterface, opts ...QueueOption) workqueue.RateLimitingInterface { //nolint:staticcheck // WrapQueue is for controllers still on the untyped queue
+	wq := newWrappedQueue[any](q, opts...)
+	d.engine.registerQueue(wq.queueTracker)
+	return wq
+}
+
+// WrapTypedQueue wraps a generic typed work queue for cooperative tick completion.
+// Use this instead of WrapQueue when the controller uses
+// workqueue.TypedRateLimitingInterface[T] directly (e.g. TypedRateLimitingInterface[string]).
+// The returned queue is a drop-in replacement for the original. The limits
+// of WrapQueue apply.
+func (d *DSK) WrapTypedQueue[T comparable](q workqueue.TypedRateLimitingInterface[T], opts ...QueueOption) workqueue.TypedRateLimitingInterface[T] {
+	wq := newWrappedQueue(q, opts...)
+	d.engine.registerQueue(wq.queueTracker)
+	return wq
+}
+
+// WaitForEvents blocks until at least n events are present in the buffer, or
+// the test context is cancelled. Unlike Buffer, it does not require a preceding
+// write operation to have set up pendingRVs tracking.
+//
+// WaitForEvents uses sync.Cond.Wait internally, which is durably blocking for
+// testing/synctest. This makes it safe to call from within a synctest bubble
+// when waiting for events driven by external I/O (e.g. HTTP watch responses)
+// that would otherwise prevent synctest.Wait from returning.
+func (d *DSK) WaitForEvents(n int) {
+	d.helperTB().Helper()
+	if err := d.engine.waitForBufferCount(d.tb.Context(), n); err != nil {
+		d.tb.Fatal(err)
+	}
+}
+
+// Buffer waits for any write-triggered watch events to arrive, then returns the
+// full set of buffered events pending delivery. Returns plain []PendingEvent for
+// easy filtering and use with property testing libraries such as pgregory.net/rapid.
+//
+// Events are in the order Tick delivers them. Each watch keeps the order its
+// events arrived in, as an apiserver guarantees for one watch. Across watches,
+// events follow resourceVersion: write order with the apiserver-semantics
+// fake. An event sorts by its resourceVersion or by the sort position of the
+// event before it on its watch, whichever is later; this matters for a delete
+// event, which carries the object's last stored, older, resourceVersion. Events with a non-numeric or empty resourceVersion, and the events
+// after them on the same watch, come last, in arrival order. Ties are in
+// arrival order. Flush delivers events in the order it is given them.
+func (d *DSK) Buffer() []PendingEvent {
+	d.helperTB().Helper()
+	if err := d.engine.waitForPendingRVs(d.tb.Context()); err != nil {
+		d.tb.Fatal(err)
+	}
+	return d.snapshotEvents()
+}
+
+// snapshotEvents returns the buffered events in Buffer order.
+func (d *DSK) snapshotEvents() []PendingEvent {
+	raw := d.engine.snapshot()
+	out := make([]PendingEvent, len(raw))
+	for i, pe := range raw {
+		out[i] = PendingEvent{Event: pe.event, dest: pe.dest, cluster: pe.cluster, gvr: pe.gvr, id: pe.id}
+	}
+	sortPendingEvents(out)
+	return out
+}
+
+// sortPendingEvents orders events so that each watch keeps its arrival order
+// and events on different watches follow resourceVersion.
+//
+// Walking the events in arrival order, each event's key is the larger of its
+// numeric resourceVersion and the key of the previous event on the same
+// watch. A delete carries the deleted object's last resourceVersion, which is
+// lower than the RVs of writes before it; the key keeps it after them, where
+// an apiserver sends it. An event with a non-numeric or empty
+// resourceVersion, and every later event on its watch, sorts after all keyed
+// events. Ties are broken by arrival; arrival ids are unique, so the order is
+// total.
+func sortPendingEvents(events []PendingEvent) {
+	type keyed struct {
+		ev      PendingEvent
+		key     uint64
+		numeric bool
+	}
+	ks := make([]keyed, len(events))
+	for i, ev := range events {
+		ks[i] = keyed{ev: ev}
+	}
+	slices.SortFunc(ks, func(a, b keyed) int { return cmp.Compare(a.ev.id, b.ev.id) })
+	type tail struct {
+		key        uint64
+		nonNumeric bool
+	}
+	tails := make(map[WatchID]tail)
+	for i := range ks {
+		w := ks[i].ev.Watch()
+		t := tails[w]
+		if rv, ok := ks[i].ev.numericRV(); ok && !t.nonNumeric {
+			t.key = max(t.key, rv)
+			ks[i].key, ks[i].numeric = t.key, true
+		} else {
+			t.nonNumeric = true
+		}
+		tails[w] = t
+	}
+	slices.SortFunc(ks, func(a, b keyed) int {
+		switch {
+		case a.numeric && b.numeric:
+			return cmp.Or(cmp.Compare(a.key, b.key), cmp.Compare(a.ev.id, b.ev.id))
+		case a.numeric:
+			return -1
+		case b.numeric:
+			return 1
+		default:
+			return cmp.Compare(a.ev.id, b.ev.id)
+		}
+	})
+	for i, k := range ks {
+		events[i] = k.ev
+	}
+}
+
+// GVR returns the resource the event is for.
+func (p PendingEvent) GVR() schema.GroupVersionResource { return p.gvr }
+
+// ResourceVersion returns the resourceVersion of the event's object, or "" if
+// it has none.
+func (p PendingEvent) ResourceVersion() string {
+	if p.Object == nil {
+		return ""
+	}
+	m, err := meta.Accessor(p.Object)
+	if err != nil {
+		return ""
+	}
+	return m.GetResourceVersion()
+}
+
+// Watch returns the identity of the intercepted watch that delivers the event.
+func (p PendingEvent) Watch() WatchID {
+	if p.dest == nil {
+		return 0
+	}
+	return p.dest.watchID()
+}
+
+func (p PendingEvent) numericRV() (uint64, bool) {
+	n, err := strconv.ParseUint(p.ResourceVersion(), 10, 64)
+	return n, err == nil
+}
+
+// Step flushes the first buffered event, in Buffer order, on its own and waits
+// for the reconciles it triggers, as Flush does. It first waits for pending
+// writes, as Tick does. It returns false, delivering nothing, when no event is
+// buffered.
+func (d *DSK) Step() bool {
+	d.helperTB().Helper()
+	events := d.Buffer()
+	if len(events) == 0 {
+		return false
+	}
+	d.Flush(events[:1])
+	return true
+}
+
+// Flush delivers the given events to their watch streams and waits for all
+// triggered reconciles to complete before returning.
+//
+// Flush waits for a queued item only while a worker drains that queue: the
+// queue was registered with Drained, or a goroutine is parked in Get, holds an
+// item, or took one during this Flush. With no worker, Flush returns with the
+// items still queued, so a test can drain the queue by hand. Without Drained,
+// a worker that has not yet reached its first Get when the handlers finish is
+// not seen; TickUntilSteady still waits for its reconcile.
+//
+// events must be values returned by a prior call to Buffer(). Do not modify
+// the Event.Object field of returned PendingEvent values — removal matching
+// relies on object pointer identity, and re-constructing events bypasses that.
+//
+// Events are delivered in the order given; Buffer returns them in the order
+// Tick uses (per-watch arrival order, then resourceVersion across watches).
+// Use Flush to control which events are delivered and in what order.
+// For simple cases, use Tick which flushes all buffered events.
+func (d *DSK) Flush(events []PendingEvent) {
+	d.helperTB().Helper()
+	if err := d.flush(d.tb.Context(), events); err != nil {
+		d.tb.Fatal(err)
+	}
+}
+
+func (d *DSK) flush(ctx context.Context, events []PendingEvent) error {
+	if len(events) > 0 && !d.engine.hasQueues() {
+		d.tb.Logf("dsk: Flush called with %d event(s) but no queues are registered via NewRateLimitingQueue, WrapQueue or WrapTypedQueue — controller reconciles will not be tracked and Flush will return immediately after delivering events", len(events))
+	}
+	raw := make([]pendingEvent, len(events))
+	for i, pe := range events {
+		if pe.dest == nil || pe.id == 0 {
+			return fmt.Errorf("dsk: Flush received a PendingEvent not returned by Buffer()")
+		}
+		raw[i] = pendingEvent{event: pe.Event, dest: pe.dest, cluster: pe.cluster, gvr: pe.gvr, id: pe.id}
+	}
+	d.engine.removeFromBuffer(raw)
+	return d.engine.flush(ctx, raw)
+}
+
+// Tick flushes all currently buffered watch events and waits for all triggered
+// reconciles to complete. Equivalent to Flush(d.Buffer()): events are delivered
+// in Buffer order: each watch in arrival order, and resourceVersion order
+// across watches.
+func (d *DSK) Tick() {
+	d.helperTB().Helper()
+	if err := d.tick(d.tb.Context()); err != nil {
+		d.tb.Fatal(err)
+	}
+}
+
+func (d *DSK) tick(ctx context.Context) error {
+	if err := d.engine.waitForPendingRVs(ctx); err != nil {
+		return err
+	}
+	return d.flush(ctx, d.snapshotEvents())
+}
+
+// Ticks calls Tick n times.
+func (d *DSK) Ticks(n int) {
+	d.helperTB().Helper()
+	for range n {
+		d.Tick()
+	}
+}
+
+// TickUntilSteady ticks up to n times, returning after the first tick where
+// IsSteady is true. Calls tb.Fatal if steady state is not reached within n ticks.
+//
+// After each tick, TickUntilSteady waits until no registered queue owes work:
+// every item added has been dequeued and is Done, including an item re-added
+// while it was processing and an AddAfter requeue whose deadline has passed.
+// So a controller that requeues once converges in a single tick rather than
+// requiring n>1, and a reconcile that starts after the tick's window closes is
+// still waited for. A queue with no worker draining it, and no Add or Get
+// during the tick's window, is not waited on, so TickUntilSteady still
+// exhausts its tick budget when the queue has stuck items that are never
+// processed.
+func (d *DSK) TickUntilSteady(n int) {
+	d.helperTB().Helper()
+	if n <= 0 {
+		d.tb.Fatalf("dsk: TickUntilSteady requires n > 0, got %d", n)
+		return
+	}
+	for range n {
+		d.Tick()
+		if err := d.engine.waitForQueuesIdle(d.tb.Context()); err != nil {
+			d.tb.Fatal(err)
+			return
+		}
+		// A reconcile's writes owe events that may not have arrived yet;
+		// steadiness is judged once they have.
+		if err := d.engine.waitForPendingRVs(d.tb.Context()); err != nil {
+			d.tb.Fatal(err)
+			return
+		}
+		if d.IsSteady() {
+			return
+		}
+	}
+	d.tb.Fatalf("controller did not reach steady state after %d ticks: %s", n, d.engine.unsteadiness())
+}
+
+// IsSteady returns true when the event buffer is empty and no registered queue
+// owes work: nothing is queued or processing.
+//
+// IsSteady does not count delayed requeues that are not yet due: items
+// requeued via AddAfter with a positive duration, or via AddRateLimited, wait
+// in the delaying queue's heap where queue.Len() cannot see them. A controller
+// can be steady now and still have a requeue due later.
+func (d *DSK) IsSteady() bool {
+	return d.engine.isSteady()
+}

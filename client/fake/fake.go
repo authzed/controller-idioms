@@ -232,6 +232,7 @@ func createDynamicScheme(originalScheme *runtime.Scheme) *runtime.Scheme {
 type fakeDynamicClient struct {
 	*dynamicfake.FakeDynamicClient
 	fieldManagedTracker clientgotesting.ObjectTracker
+	apiServer           bool
 }
 
 // Resource returns a namespaceableResourceInterface for the given resource
@@ -559,7 +560,21 @@ func newFakeClientWithSpec(scheme *runtime.Scheme, gvrToListKind map[schema.Grou
 	return &fakeDynamicClient{
 		FakeDynamicClient:   upstreamClient,
 		fieldManagedTracker: fieldManagedTracker,
+		apiServer:           semantics,
 	}
+}
+
+// APIServerSemantics reports whether the client was built with
+// WithAPIServerSemantics: every stored write gets a new resourceVersion, and
+// a write that changes nothing keeps the stored one and sends no watch event.
+func (c *fakeDynamicClient) APIServerSemantics() bool {
+	return c.apiServer
+}
+
+// TestingFake returns the client-go testing.Fake the client is built on,
+// for callers that manage its reaction chains directly.
+func (c *fakeDynamicClient) TestingFake() *clientgotesting.Fake {
+	return &c.Fake
 }
 
 // checkApplyUID mirrors the API server's handling of a metadata.uid in an

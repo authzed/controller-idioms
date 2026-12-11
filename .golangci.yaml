@@ -2,6 +2,9 @@
 version: "2"
 run:
   allow-parallel-runners: true
+  # dsk's files build only with the dsk tag; lint them too.
+  build-tags:
+    - "dsk"
 linters:
   enable:
     - "bidichk"
