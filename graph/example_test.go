@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,14 +22,18 @@ import (
 	"github.com/authzed/ctxkey"
 
 	"github.com/authzed/controller-idioms/adopt"
+	"github.com/authzed/controller-idioms/client"
 	"github.com/authzed/controller-idioms/client/fake"
 	"github.com/authzed/controller-idioms/component"
+	"github.com/authzed/controller-idioms/finalizer"
 	"github.com/authzed/controller-idioms/graph"
 	"github.com/authzed/controller-idioms/informers"
 	"github.com/authzed/controller-idioms/internal/widget"
+	"github.com/authzed/controller-idioms/pause"
 	"github.com/authzed/controller-idioms/queue"
 	"github.com/authzed/controller-idioms/resource"
 	"github.com/authzed/controller-idioms/state"
+	"github.com/authzed/controller-idioms/status"
 )
 
 // conv is how the widget controller marks the objects it manages. Its
@@ -87,6 +92,118 @@ func Example() {
 	// creds owners: [example.authzed.com/owned-by-web]
 	// web-settings edited, queued: default/web
 	// creds edited, queued: default/web
+}
+
+// A whole pass of the widget controller, top to bottom. It reads the Widget,
+// stops if a user paused it, keeps a finalizer on it, adopts creds and
+// creates web-settings through the Graph, and reports Ready.
+//
+// Pause and the finalizer steps write the Widget themselves, so they run
+// before Batched: SetFinalizer stores the Widget its write returned, and
+// Batched starts from that one. Batched writes the status once, at the end,
+// with an UpdateStatus the fake API server checks the resourceVersion of.
+// A second pass finds nothing to write.
+func Example_pass() {
+	web := widget.New("web")
+	web.Namespace = "default"
+	cluster := newCluster(userSecret("creds"), web)
+	defer cluster.Close()
+	cleanup := finalizer.New[*widget.Widget](cluster.client, widget.GVR, widget.GVK, "example.authzed.com/cleanup")
+	g := widgetGraph(cluster)
+
+	pass := state.Sequence(
+		state.Do(cluster.getWidget),
+		pause.Pause("example.authzed.com/paused", widgetObject, cluster.updateStatus),
+		finalizer.SetFinalizer(widgetObject, cleanup.Add),
+		finalizer.Finalize(widgetObject, cleanup.Remove, state.Do(deleteBackups)),
+		widgetStatus.Batched(cluster.updateStatus,
+			g.Steps(),
+			state.Do(markReady),
+			queue.Done,
+		),
+	)
+
+	// "creds" is the Secret web's spec names, which the Graph adopts.
+	cluster.runPass(ownerOf(web), "creds", pass)
+	fmt.Println("finalizers:", cluster.widget("web").Finalizers)
+	fmt.Println("web-settings:", cluster.configMap("web-settings").Data)
+	fmt.Println("creds owners:", keys(cluster.secret("creds").Annotations))
+
+	fmt.Println("== second pass")
+	cluster.runPass(ownerOf(web), "creds", pass)
+
+	// Output:
+	// status written: Ready=True
+	// finalizers: [example.authzed.com/cleanup]
+	// web-settings: map[mode:fast]
+	// creds owners: [example.authzed.com/owned-by-web]
+	// == second pass
+}
+
+var (
+	// widgetObject holds the Widget a pass reconciles, read from the server,
+	// and widgetStatus is its status.
+	widgetObject = ctxkey.New[*widget.Widget]()
+	widgetStatus = status.Of(widgetObject)
+)
+
+// widgetGraph is the Graph of Example: the Widget owns its settings
+// ConfigMap and references the Secret its spec names.
+func widgetGraph(c *cluster) *graph.Graph {
+	return graph.Define(
+		graph.Owns(component.NewManaged(c.configMaps, widgetKey, "example.authzed.com/settings-hash", buildSettings)),
+		graph.References(adopt.New(c.secrets, widgetKey, secretRef, credentials)),
+	)
+}
+
+// getWidget reads the Widget the pass is for, as an informer would hand it
+// to the controller.
+func (c *cluster) getWidget(ctx context.Context) context.Context {
+	return widgetObject.Set(ctx, c.widget(widgetKey.MustValue(ctx).Name))
+}
+
+// widget reads a Widget in default from the server.
+func (c *cluster) widget(name string) *widget.Widget {
+	w, err := client.For[*widget.Widget](c.client, widget.GVR).Get(context.Background(), "default", name, metav1.GetOptions{})
+	if err != nil {
+		panic(err)
+	}
+	return w
+}
+
+func deleteBackups(ctx context.Context) context.Context {
+	fmt.Println("deleting backups")
+	return ctx
+}
+
+func markReady(ctx context.Context) context.Context {
+	widgetStatus.Set(ctx, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Available"})
+	return ctx
+}
+
+// updateStatus writes w's status with UpdateStatus and prints the
+// conditions it wrote. The write sends w's resourceVersion, so the fake API
+// server answers a stale one with a Conflict, as a real one would. It
+// updates w to the stored object, so a step after it sees the new
+// resourceVersion.
+func (c *cluster) updateStatus(ctx context.Context, w *widget.Widget) error {
+	u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(w)
+	if err != nil {
+		return err
+	}
+	stored, err := c.client.Resource(widget.GVR).Namespace(w.Namespace).UpdateStatus(ctx, &unstructured.Unstructured{Object: u}, metav1.UpdateOptions{})
+	if err != nil {
+		return err
+	}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(stored.Object, w); err != nil {
+		return err
+	}
+	out := make([]string, 0, len(w.Status.Conditions))
+	for _, c := range w.Status.Conditions {
+		out = append(out, c.Type+"="+string(c.Status))
+	}
+	fmt.Println("status written:", strings.Join(out, " "))
+	return nil
 }
 
 // The same Graph, built through a Builder: it makes each kind's cache,
@@ -223,6 +340,9 @@ func newCluster(objs ...runtime.Object) *cluster {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		panic(err)
 	}
+	if err := widget.AddToScheme(scheme); err != nil {
+		panic(err)
+	}
 	client := fake.NewClient(scheme, fake.WithObjects(objs...), fake.WithAPIServerSemantics())
 	c := &cluster{client: client, kube: informers.NewCluster(client), set: informers.NewSet()}
 	c.configMaps = managedResource[*corev1.ConfigMap](c, configMapsGVR, newConfigMap)
@@ -256,6 +376,9 @@ func (c *cluster) runPass(owner types.NamespacedName, ref string, step state.New
 	ctx = queue.NewQueueOperationsCtx().WithValue(ctx, q)
 	ctx = secretRef.Set(widgetKey.Set(ctx, owner), types.NamespacedName{Namespace: owner.Namespace, Name: ref})
 	state.Run(ctx, step)
+	if err := q.Error(); err != nil {
+		fmt.Println("queue error:", err)
+	}
 }
 
 // sync waits until every watch has listed, and the managed ConfigMap and
