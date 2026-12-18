@@ -14,7 +14,9 @@ jobs:
     name: "Check Signature"
     runs-on: "ubuntu-latest"
     steps:
-      - uses: "authzed/actions/cla-check@main"
+      # Pinned before authzed/actions@2093220c, which SHA-pins cla-assistant
+      # and fails at startup here.
+      - uses: "authzed/actions/cla-check@11667c9b2e8b3649ad2af4d788e57d18f8e8eaf1"  # main
         with:
           github_token: "${{ secrets.GITHUB_TOKEN }}"
           cla_assistant_token: "${{ secrets.CLA_ASSISTANT_ACCESS_TOKEN }}"
