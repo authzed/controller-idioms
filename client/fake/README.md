@@ -4,7 +4,8 @@ Enhanced fake dynamic client for testing Kubernetes controllers with Custom Reso
 
 ## Features
 
-- **Server-Side Apply**: Full field management and strategic merge patch support
+- **Server-Side Apply**: Full field management, merged by the Kubernetes OpenAPI schema and CRD schemas
+- **Strategic Merge Patch**: For kinds with a Go type in the scheme; 415 for CRD resources, as on a real API server
 - **CRD Support**: Automatic registration and schema validation
 - **Multi-Version CRDs**: Support for CRDs with multiple API versions
 - **Embedded CRDs**: Load CRDs from `go:embed` byte data
@@ -135,6 +136,19 @@ applied, err := client.Resource(gvr).Namespace("default").Apply(
     },
 )
 ```
+
+Apply merges by schema. Built-in types use the Kubernetes OpenAPI spec embedded in this package (or the one given with `WithOpenAPISpec`). CRD resources use the CRD's schema, so `x-kubernetes-list-type: map` with `x-kubernetes-list-map-keys` (the kubebuilder `+listType=map` and `+listMapKey` markers) merges list entries by key. A kind with no schema gets a deduced one: maps merge field by field and lists are replaced whole.
+
+### Patch Types
+
+| Patch type | Built-in kinds | CRD resources (`WithCRDs`, `WithCRDBytes`) | Other kinds with a Go type in the scheme |
+|---|---|---|---|
+| JSON patch | Yes | Yes | Yes |
+| Merge patch | Yes | Yes | Yes |
+| Apply | Yes | Yes | Yes (deduced schema) |
+| Strategic merge patch | Yes | 415 Unsupported Media Type | Yes |
+
+A real API server serves CRD resources with JSON patch, merge patch and apply only, even when the client has Go types for them. For keyed list merges on a CRD, use apply with `+listType=map` and `+listMapKey`. The last column covers kinds served by an aggregated API server, which accepts strategic merge patches.
 
 ### Multi-Version CRDs
 

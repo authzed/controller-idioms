@@ -1,14 +1,21 @@
 package fake
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/meta/testrestmapper"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -17,12 +24,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/managedfields"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/kube-openapi/pkg/validation/spec"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/structured-merge-diff/v6/typed"
 )
 
@@ -121,11 +131,8 @@ func NewClient(scheme *runtime.Scheme, opts ...ClientOption) dynamic.Interface {
 		finalMappings[gvr] = listKind
 	}
 
-	// Create client with appropriate spec
-	if config.openAPISpec != "" {
-		return newFakeClientWithSpec(scheme, finalMappings, config.openAPISpec, allCRDs, config.objects...)
-	}
-	return newFakeClient(scheme, finalMappings, allCRDs, config.objects...)
+	// Create client with appropriate spec; an empty path uses the embedded one.
+	return newFakeClientWithSpec(scheme, finalMappings, config.openAPISpec, allCRDs, config.objects...)
 }
 
 // NewFakeDynamicClient creates a fake dynamic client with apply support.
@@ -252,69 +259,21 @@ func (c *fakeDynamicResourceClient) Namespace(ns string) dynamic.ResourceInterfa
 	}
 }
 
-// Apply performs server-side apply with proper PatchOptions handling
-func (c *fakeDynamicResourceClient) Apply(_ context.Context, name string, obj *unstructured.Unstructured, options metav1.ApplyOptions, _ ...string) (*unstructured.Unstructured, error) {
-	// Convert the apply options to patch options to preserve field manager
+// Apply performs server-side apply by issuing an ApplyPatchType patch through
+// the fake's action pipeline, so the apply is recorded in Actions() and can be
+// intercepted by reactors. The apply itself is executed by the patch reactor
+// installed in newFakeClientWithSpec.
+func (c *fakeDynamicResourceClient) Apply(ctx context.Context, name string, obj *unstructured.Unstructured, options metav1.ApplyOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	data, err := runtime.Encode(unstructured.UnstructuredJSONScheme, obj)
+	if err != nil {
+		return nil, err
+	}
 	patchOptions := metav1.PatchOptions{
 		FieldManager: options.FieldManager,
 		Force:        &options.Force,
 		DryRun:       options.DryRun,
 	}
-
-	// Get the original object from upstream tracker to check if it exists
-	upstreamTracker := c.client.Tracker()
-	originalObj, getErr := upstreamTracker.Get(c.resource, c.namespace, name)
-
-	// If object exists in upstream but not in field managed tracker, add it
-	if getErr == nil {
-		// Check if object exists in field managed tracker
-		_, fmtGetErr := c.fieldManagedTracker.Get(c.resource, c.namespace, name)
-		if fmtGetErr != nil {
-			// Object doesn't exist in field managed tracker, create it
-			if createErr := c.fieldManagedTracker.Create(c.resource, originalObj, c.namespace); createErr != nil {
-				return nil, createErr
-			}
-		}
-	}
-
-	// Apply using the field managed tracker with proper PatchOptions
-	err := c.fieldManagedTracker.Apply(c.resource, obj, c.namespace, patchOptions)
-	if err != nil {
-		return nil, err
-	}
-
-	// Get the result back from field managed tracker
-	result, err := c.fieldManagedTracker.Get(c.resource, c.namespace, name)
-	if err != nil {
-		return nil, err
-	}
-
-	// Ensure result is unstructured for consistency
-	var finalResult *unstructured.Unstructured
-	if unstructuredResult, ok := result.(*unstructured.Unstructured); ok {
-		finalResult = unstructuredResult
-	} else {
-		// Convert typed object to unstructured
-		unstructuredObj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(result)
-		if err != nil {
-			return nil, err
-		}
-		finalResult = &unstructured.Unstructured{Object: unstructuredObj}
-	}
-
-	// Sync with upstream client storage so Get operations work
-	// Always try update first since the object should exist
-	updateErr := upstreamTracker.Update(c.resource, finalResult, c.namespace)
-	if updateErr != nil {
-		// If update fails, try create (object might not exist in upstream tracker)
-		createErr := upstreamTracker.Create(c.resource, finalResult, c.namespace)
-		if createErr != nil {
-			// Both operations failed, return the update error as it's more informative
-			return nil, updateErr
-		}
-	}
-
-	return finalResult, nil
+	return c.Patch(ctx, name, types.ApplyPatchType, data, patchOptions, subresources...)
 }
 
 // ApplyStatus applies the status subresource
@@ -356,28 +315,14 @@ func (c *fakeDynamicResourceClient) Watch(ctx context.Context, opts metav1.ListO
 }
 
 func (c *fakeDynamicResourceClient) Patch(ctx context.Context, name string, pt types.PatchType, data []byte, options metav1.PatchOptions, subresources ...string) (*unstructured.Unstructured, error) {
-	// Handle ApplyPatchType by redirecting to Apply method which has proper SSA conflict handling
-	if pt == types.ApplyPatchType {
-		// Convert patch data to unstructured object
-		var obj unstructured.Unstructured
-		if err := json.Unmarshal(data, &obj); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal apply patch data: %w", err)
-		}
-
-		// Convert PatchOptions to ApplyOptions
-		applyOptions := metav1.ApplyOptions{
-			FieldManager: options.FieldManager,
-			DryRun:       options.DryRun,
-		}
-		if options.Force != nil {
-			applyOptions.Force = *options.Force
-		}
-
-		// Use Apply method for proper SSA handling
-		return c.Apply(ctx, name, &obj, applyOptions, subresources...)
+	// Apply patches are executed by the patch reactor in newFakeClientWithSpec,
+	// which applies SSA semantics against the field-managed tracker. Normalise
+	// a nil Force to false to match what Apply sends.
+	if pt == types.ApplyPatchType && options.Force == nil {
+		options.Force = ptr.To(false)
 	}
 
-	// For other patch types, delegate to upstream client
+	// Delegate to the upstream client so the action is recorded and reactors run.
 	return c.client.FakeDynamicClient.Resource(c.resource).Namespace(c.namespace).Patch(ctx, name, pt, data, options, subresources...)
 }
 
@@ -464,16 +409,17 @@ func createTypeConverterWithOpenAPISpec(specPath string, crds []*apiextensionsv1
 	return managedfields.NewTypeConverter(openapiSpec, false)
 }
 
-// newFakeClient creates a dynamic.Interface with apply support configured.
-func newFakeClient(scheme *runtime.Scheme, gvrToListKind map[schema.GroupVersionResource]string, crds []*apiextensionsv1.CustomResourceDefinition, objects ...runtime.Object) dynamic.Interface {
-	return newFakeClientWithSpec(scheme, gvrToListKind, "", crds, objects...)
-}
-
-// newFakeClientWithSpec creates a dynamic.Interface with apply support configured using a custom OpenAPI spec.
+// newFakeClientWithSpec creates a dynamic.Interface with apply support
+// configured using a custom OpenAPI spec (the embedded one if specPath is
+// empty).
 func newFakeClientWithSpec(scheme *runtime.Scheme, gvrToListKind map[schema.GroupVersionResource]string, specPath string, crds []*apiextensionsv1.CustomResourceDefinition, objects ...runtime.Object) dynamic.Interface {
 	// Register CRD types with the scheme if provided
 	if len(crds) > 0 {
 		registerCRDTypesWithScheme(scheme, crds, gvrToListKind)
+	}
+	crdResources := make(map[schema.GroupResource]bool, len(crds))
+	for _, crd := range crds {
+		crdResources[schema.GroupResource{Group: crd.Spec.Group, Resource: crd.Spec.Names.Plural}] = true
 	}
 
 	// Create a dynamic scheme with only unstructured types to prevent type conversion issues
@@ -491,6 +437,7 @@ func newFakeClientWithSpec(scheme *runtime.Scheme, gvrToListKind map[schema.Grou
 	// Create a hybrid field managed tracker that can handle both OpenAPI schema types
 	// and custom types not in the schema
 	fieldManagedTracker := clientgotesting.NewFieldManagedObjectTracker(scheme, decoder, typeConverter)
+	crdApply := newCRDApplier(typeConverter, crds)
 
 	// Convert typed objects to unstructured before passing to upstream client
 	// This ensures compatibility with the dynamic scheme that only knows about unstructured types
@@ -534,7 +481,10 @@ func newFakeClientWithSpec(scheme *runtime.Scheme, gvrToListKind map[schema.Grou
 			return false, nil, nil
 		}
 
-		// Only handle ApplyPatchType
+		if patchAction.GetPatchType() == types.StrategicMergePatchType {
+			return strategicMergePatch(scheme, crdResources, upstreamClient.Tracker(), patchAction)
+		}
+		// Otherwise only handle ApplyPatchType
 		if patchAction.GetPatchType() != types.ApplyPatchType {
 			return false, nil, nil
 		}
@@ -553,54 +503,20 @@ func newFakeClientWithSpec(scheme *runtime.Scheme, gvrToListKind map[schema.Grou
 			patchAction.GetName(),
 		)
 
-		// If object exists in upstream but not in field managed tracker, add it
-		if getErr == nil {
-			// Check if object exists in field managed tracker
-			_, fmtGetErr := fieldManagedTracker.Get(
-				patchAction.GetResource(),
-				patchAction.GetNamespace(),
-				patchAction.GetName(),
-			)
-			if fmtGetErr != nil {
-				// Object doesn't exist in field managed tracker, create it
-				if createErr := fieldManagedTracker.Create(patchAction.GetResource(), originalObj, patchAction.GetNamespace()); createErr != nil {
-					return true, nil, createErr
-				}
-			}
-		}
-
-		// Apply using field managed tracker
-		err = fieldManagedTracker.Apply(
-			patchAction.GetResource(),
-			unstructuredApply,
-			patchAction.GetNamespace(),
-			patchAction.PatchOptions,
-		)
-		if err != nil {
+		if err := checkApplyUID(patchAction, unstructuredApply, originalObj, getErr); err != nil {
 			return true, nil, err
 		}
 
-		// Get the result back from field managed tracker
-		result, err := fieldManagedTracker.Get(
-			patchAction.GetResource(),
-			patchAction.GetNamespace(),
-			patchAction.GetName(),
-		)
-		if err != nil {
-			return true, nil, err
+		// Apply onto the live object. Writes other than apply (create,
+		// update, update status, delete) only reach the upstream tracker, so
+		// bring the field managed tracker's copy up to date first.
+		if syncErr := syncFieldManaged(fieldManagedTracker, patchAction.GetResource(), patchAction.GetNamespace(), patchAction.GetName(), originalObj, getErr); syncErr != nil {
+			return true, nil, syncErr
 		}
 
-		// Ensure result is unstructured for consistency
-		var finalResult *unstructured.Unstructured
-		if unstructuredResult, ok := result.(*unstructured.Unstructured); ok {
-			finalResult = unstructuredResult
-		} else {
-			// Convert typed object to unstructured
-			unstructuredObj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(result)
-			if err != nil {
-				return true, nil, err
-			}
-			finalResult = &unstructured.Unstructured{Object: unstructuredObj}
+		finalResult, err := fieldManagedApply(crdApply, fieldManagedTracker, patchAction, unstructuredApply)
+		if err != nil {
+			return true, nil, err
 		}
 
 		// Sync with upstream client storage so Get operations work
@@ -622,6 +538,178 @@ func newFakeClientWithSpec(scheme *runtime.Scheme, gvrToListKind map[schema.Grou
 		FakeDynamicClient:   upstreamClient,
 		fieldManagedTracker: fieldManagedTracker,
 	}
+}
+
+// checkApplyUID mirrors the API server's handling of a metadata.uid in an
+// apply. If no object exists, the apply is a Conflict and creates nothing
+// (k8s.io/apiserver pkg/endpoints/handlers/patch.go applyPatch). If one
+// exists with a different UID, there is no storage precondition on the apply
+// path; SSA merges the UID into the live object and update validation
+// rejects the change as an immutable field, a 422 Invalid
+// (pkg/registry/rest/update.go BeforeUpdate, apimachinery pkg/api/validation
+// ValidateImmutableField).
+func checkApplyUID(action clientgotesting.PatchActionImpl, apply *unstructured.Unstructured, stored runtime.Object, getErr error) error {
+	applyUID := apply.GetUID()
+	if applyUID == "" {
+		return nil
+	}
+	if getErr != nil {
+		return apierrors.NewConflict(action.GetResource().GroupResource(), action.GetName(),
+			fmt.Errorf("uid mismatch: the provided object specified uid %s, and no existing object was found", applyUID))
+	}
+	if m, err := meta.Accessor(stored); err == nil && m.GetUID() != applyUID {
+		return apierrors.NewInvalid(apply.GroupVersionKind().GroupKind(), action.GetName(),
+			field.ErrorList{field.Invalid(field.NewPath("metadata", "uid"), applyUID, "field is immutable")})
+	}
+	return nil
+}
+
+// fieldManagedApply runs a server-side apply against the field managed
+// tracker and returns the resulting object. It does not touch the upstream
+// tracker.
+func fieldManagedApply(crd *crdApplier, tracker clientgotesting.ObjectTracker, action clientgotesting.PatchActionImpl, apply *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	gvr, ns, name := action.GetResource(), action.GetNamespace(), action.GetName()
+	if apply.GetName() == "" && name != "" {
+		// The API server merges the body into the live object, so the name
+		// is the URL's; with no live object the merged object has none, and
+		// the name check refuses it (k8s.io/apiserver pkg/endpoints/handlers
+		// rest.go checkName). A URL with no name is left as it was: the fake
+		// stores objects with an empty name, which the API server refuses.
+		if _, err := tracker.Get(gvr, ns, name); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, apierrors.NewBadRequest(fmt.Sprintf("the name of the object () does not match the name on the URL (%s)", name))
+			}
+			return nil, err
+		}
+		apply = apply.DeepCopy()
+		apply.SetName(name)
+	}
+	if result, ok, err := crd.apply(tracker, action, apply); ok {
+		return result, err
+	}
+	if err := tracker.Apply(gvr, apply, ns, action.PatchOptions); err != nil {
+		return nil, err
+	}
+	result, err := tracker.Get(gvr, ns, name)
+	if err != nil {
+		return nil, err
+	}
+	if u, ok := result.(*unstructured.Unstructured); ok {
+		return u, nil
+	}
+	m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(result)
+	if err != nil {
+		return nil, err
+	}
+	return &unstructured.Unstructured{Object: m}, nil
+}
+
+// strategicMergePatch applies a strategic merge patch to a stored object
+// whose kind scheme has a Go type for: the upstream tracker stores
+// unstructured objects, which carry no merge keys, so it cannot. Kinds the
+// scheme does not know are left to the upstream tracker. A patch that changes
+// metadata.uid is Invalid, as the API server's update validation makes it.
+//
+// Resources in crdResources are served by a CRD, and the API server accepts
+// only JSON patch, merge patch and apply for them: the patch is a 415, even if
+// the scheme has a Go type for the kind.
+func strategicMergePatch(scheme *runtime.Scheme, crdResources map[schema.GroupResource]bool, tracker clientgotesting.ObjectTracker, action clientgotesting.PatchActionImpl) (bool, runtime.Object, error) {
+	if gr := action.GetResource().GroupResource(); crdResources[gr] {
+		return true, nil, unsupportedPatch(action.GetPatchType(), gr.String())
+	}
+	stored, err := tracker.Get(action.GetResource(), action.GetNamespace(), action.GetName())
+	if err != nil {
+		return true, nil, err
+	}
+	current, ok := stored.(*unstructured.Unstructured)
+	if !ok {
+		return false, nil, nil
+	}
+	typedObj, err := scheme.New(current.GroupVersionKind())
+	if err != nil {
+		return false, nil, nil
+	}
+	original, err := current.MarshalJSON()
+	if err != nil {
+		return true, nil, err
+	}
+	merged, err := strategicpatch.StrategicMergePatch(original, action.GetPatch(), typedObj)
+	if err != nil {
+		return true, nil, apierrors.NewBadRequest(err.Error())
+	}
+	patched := &unstructured.Unstructured{}
+	if err := patched.UnmarshalJSON(merged); err != nil {
+		return true, nil, err
+	}
+	if patched.GetUID() != current.GetUID() {
+		return true, nil, apierrors.NewInvalid(current.GroupVersionKind().GroupKind(), action.GetName(),
+			field.ErrorList{field.Invalid(field.NewPath("metadata", "uid"), patched.GetUID(), "field is immutable")})
+	}
+	if err := tracker.Update(action.GetResource(), patched, action.GetNamespace()); err != nil {
+		return true, nil, err
+	}
+	return true, patched, nil
+}
+
+// unsupportedPatch is the API server's 415 for a patch type the resource does
+// not accept; what names the kind or resource.
+func unsupportedPatch(pt types.PatchType, what string) error {
+	return &apierrors.StatusError{ErrStatus: metav1.Status{
+		Status:  metav1.StatusFailure,
+		Code:    415,
+		Reason:  metav1.StatusReasonUnsupportedMediaType,
+		Message: fmt.Sprintf("the body of the request was in an unknown format - accepted media types for %s include: %s is not one of them", what, pt),
+	}}
+}
+
+// syncFieldManaged makes the field managed tracker's copy of an object match
+// the upstream tracker's: dropped if upstream has none (getErr set),
+// recreated if absent or replaced (different UID), and updated if a
+// non-apply write changed it. An update keeps the managed fields the
+// upstream copy carries, so ownership recorded by earlier applies survives.
+func syncFieldManaged(tracker clientgotesting.ObjectTracker, gvr schema.GroupVersionResource, ns, name string, upstream runtime.Object, getErr error) error {
+	current, fmtErr := tracker.Get(gvr, ns, name)
+	switch {
+	case getErr != nil && fmtErr != nil:
+		return nil
+	case getErr != nil:
+		return tracker.Delete(gvr, ns, name)
+	case fmtErr != nil:
+		return tracker.Create(gvr, upstream, ns)
+	}
+	same, replaced, err := compareTracked(upstream, current)
+	if err != nil || same {
+		return err
+	}
+	if replaced {
+		if err := tracker.Delete(gvr, ns, name); err != nil {
+			return err
+		}
+		return tracker.Create(gvr, upstream, ns)
+	}
+	return tracker.Update(gvr, upstream, ns)
+}
+
+// compareTracked reports whether a and b are the same object content
+// (ignoring resourceVersion), and whether they are different objects (UIDs
+// differ).
+func compareTracked(a, b runtime.Object) (same, replaced bool, err error) {
+	ua, err := runtime.DefaultUnstructuredConverter.ToUnstructured(a)
+	if err != nil {
+		return false, false, err
+	}
+	ub, err := runtime.DefaultUnstructuredConverter.ToUnstructured(b)
+	if err != nil {
+		return false, false, err
+	}
+	ma, mb := &unstructured.Unstructured{Object: ua}, &unstructured.Unstructured{Object: ub}
+	if ma.GetUID() != mb.GetUID() {
+		return false, true, nil
+	}
+	ma, mb = ma.DeepCopy(), mb.DeepCopy()
+	ma.SetResourceVersion("")
+	mb.SetResourceVersion("")
+	return equality.Semantic.DeepEqual(ma.Object, mb.Object), false, nil
 }
 
 // hybridTypeConverter combines OpenAPI schema converter with deduced converter
@@ -753,12 +841,20 @@ func processStrategicMergePatchAnnotations(schema *spec.Schema, crdSchema *apiex
 
 // parseCRDsFromBytes parses CRDs from byte data that may contain multiple YAML documents
 func parseCRDsFromBytes(data []byte) ([]*apiextensionsv1.CustomResourceDefinition, error) {
-	// Split by YAML document separator
-	documents := strings.Split(string(data), "---")
-	crds := make([]*apiextensionsv1.CustomResourceDefinition, 0, len(documents))
+	// Split on document separator lines only: "---" inside a document, such
+	// as in a description, does not end it.
+	reader := yaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(data)))
+	var crds []*apiextensionsv1.CustomResourceDefinition
 
-	for _, doc := range documents {
-		doc = strings.TrimSpace(doc)
+	for {
+		raw, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to split YAML documents: %w", err)
+		}
+		doc := strings.TrimSpace(string(raw))
 		if doc == "" {
 			continue
 		}
