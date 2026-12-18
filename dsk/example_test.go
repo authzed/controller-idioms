@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -115,7 +117,84 @@ func TestExample_WrapInformer(t *testing.T) {
 	}
 }
 
+// A controller checks each Widget again five minutes after every pass, as a
+// pass that ends in queue.RequeueAfter(5*time.Minute) does. Inside a
+// testing/synctest bubble, Advance runs the next twelve minutes of that
+// controller's life at once, and each pass runs exactly at its deadline.
+func TestExample_Advance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := dsk.New(t)
+		client := newClient(t, d)
+		var passes []time.Time
+		startController(t, d, client, func(string) (requeueAfter time.Duration) {
+			passes = append(passes, time.Now())
+			return 5 * time.Minute
+		})
+
+		create(t, client, widget.GVR, newWidget("web", 1))
+		d.TickUntilSteady(1)
+
+		// IsSteady cannot see a requeue that is not due yet. NextRequeue can.
+		if next, ok := d.NextRequeue(); !ok || next != 5*time.Minute {
+			t.Fatalf("NextRequeue() = %v, %v; want 5m0s, true", next, ok)
+		}
+
+		// Advance stops at each requeue's deadline and waits for its pass.
+		// The twelve minutes are the bubble's, and take no real time.
+		d.Advance(12 * time.Minute)
+
+		// Each pass ran five minutes after the one before.
+		sinceFirst := make([]time.Duration, 0, len(passes))
+		for _, p := range passes {
+			sinceFirst = append(sinceFirst, p.Sub(passes[0]))
+		}
+		want := []time.Duration{0, 5 * time.Minute, 10 * time.Minute}
+		if !slices.Equal(sinceFirst, want) {
+			t.Fatalf("web was reconciled at %v after its first pass, want %v", sinceFirst, want)
+		}
+		// Steady, with the pass at 15m still to come.
+		if !d.IsSteady() || !d.HasPendingRequeues() {
+			t.Fatal("want steady with a requeue pending")
+		}
+	})
+}
+
 var configMapsGVR = corev1.SchemeGroupVersion.WithResource("configmaps")
+
+// startController runs a controller that calls reconcile for each Widget's
+// name. A positive requeueAfter queues the name again after that long, as
+// queue.RequeueAfter does.
+func startController(t *testing.T, d *dsk.DSK, client dynamic.Interface, reconcile func(name string) (requeueAfter time.Duration)) {
+	t.Helper()
+	set := informers.NewSet(informers.WithInformerWrapper(d.WrapInformer))
+	widgets := set.Watch[*widget.Widget](informers.NewCluster(client), widget.GVR)
+	q := d.NewRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string](), workqueue.TypedRateLimitingQueueConfig[string]{}, dsk.Drained())
+	t.Cleanup(func() {
+		q.ShutDown()
+		widgets.Close()
+	})
+	if err := addHandler(widgets, cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) { q.Add(obj.(*widget.Widget).Name) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !widgets.WaitForSync(t.Context()) {
+		t.Fatal("widgets did not sync")
+	}
+
+	go func() {
+		for {
+			name, quit := q.Get()
+			if quit {
+				return
+			}
+			if after := reconcile(name); after > 0 {
+				q.AddAfter(name, after)
+			}
+			q.Done(name)
+		}
+	}()
+}
 
 // newClient returns a fake cluster of Widgets and ConfigMaps, wrapped by d.
 func newClient(t *testing.T, d *dsk.DSK) dynamic.Interface {

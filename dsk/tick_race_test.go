@@ -147,6 +147,52 @@ func TestTickUntilSteady_WaitsForReAddWhileProcessing(t *testing.T) {
 	})
 }
 
+// A requeue that comes due goes into the queue through the delaying queue's
+// own Add. Advance must still wait for its reconcile.
+func TestAdvance_WaitsForSurfacedRequeue(t *testing.T) {
+	forEachQueue(t, func(t *testing.T, newQueue queueBuilder) {
+		f := newRaceFixture(t, newQueue, nil, func(f *raceFixture, key string) {
+			if f.reconciles.Load() == 0 {
+				f.q.AddAfter(key, time.Minute)
+			}
+			time.Sleep(time.Second)
+		})
+		defer f.stop()
+		f.d.TickUntilSteady(5)
+		f.settled(t, "TickUntilSteady", 1)
+		f.d.Advance(time.Minute)
+		f.settled(t, "Advance", 2)
+	})
+}
+
+// A rate-limited requeue on a queue built by NewRateLimitingQueue is waited
+// for like any other.
+func TestAdvance_WaitsForRateLimitedRequeue(t *testing.T) {
+	// A first delay of a minute, so the requeue comes due after the first
+	// reconcile has finished.
+	slow := func(d *dsk.DSK, opts ...dsk.QueueOption) workqueue.TypedRateLimitingInterface[string] {
+		rl := workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Minute, time.Hour)
+		return d.NewRateLimitingQueue(rl, workqueue.TypedRateLimitingQueueConfig[string]{}, opts...)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		f := newRaceFixture(t, slow, nil, func(f *raceFixture, key string) {
+			if f.reconciles.Load() == 0 {
+				f.q.AddRateLimited(key)
+			}
+			time.Sleep(time.Second)
+		})
+		defer f.stop()
+		f.d.TickUntilSteady(5)
+		f.settled(t, "TickUntilSteady", 1)
+		dur, ok := f.d.NextRequeue()
+		if !ok {
+			t.Fatal("expected NextRequeue to see the rate-limited requeue's deadline")
+		}
+		f.d.Advance(dur)
+		f.settled(t, "Advance", 2)
+	})
+}
+
 // With Drained, Tick itself waits for a worker that reaches Get only after the
 // window closes.
 func TestTick_DrainedWaitsForLateWorker(t *testing.T) {

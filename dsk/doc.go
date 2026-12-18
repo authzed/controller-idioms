@@ -14,7 +14,11 @@
 // Widget settles within two ticks. TestExample_BufferAndFlush delivers two
 // events in both orders, then steps through the rest with Step and checks
 // IsSteady. TestExample_WrapInformer shows Tick waiting for the event
-// handlers of an informers.Set. The package README walks through them.
+// handlers of an informers.Set. TestExample_Advance runs a controller that
+// requeues every five minutes inside a testing/synctest bubble: NextRequeue
+// reports the first requeue, and Advance runs twelve minutes of virtual time
+// at once, with each pass at its deadline. The package README walks through
+// them.
 //
 // All DSK types and functions are only available when compiled with -tags dsk.
 // Importing this package without the build tag produces a build error because

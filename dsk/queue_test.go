@@ -250,6 +250,31 @@ func TestQueue_RateLimitedRequeueBetweenGetAndRecord(t *testing.T) {
 	}
 }
 
+// A queue built by NewRateLimitingQueue knows each AddRateLimited deadline.
+func TestBuiltQueue_RateLimitedRequeueHasDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q, tr := newRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string](), workqueue.TypedRateLimitingQueueConfig[string]{}, nil)
+		defer q.ShutDown()
+
+		q.AddRateLimited("a")
+		s := tr.pendingRequeues()
+		// The default controller rate limiter's first delay is 5ms.
+		if !s.pending || !s.hasNext || time.Until(s.next) != 5*time.Millisecond {
+			t.Fatalf("got %+v, want a pending requeue due in 5ms", s)
+		}
+		time.Sleep(5 * time.Millisecond)
+		synctest.Wait()
+		if tr.isIdle() {
+			t.Fatal("expected non-idle: the requeue came due")
+		}
+		item, _ := q.Get()
+		q.Done(item)
+		if !tr.isIdle() || tr.pendingRequeues().pending {
+			t.Fatal("expected idle with no pending requeues")
+		}
+	})
+}
+
 // The underlying queue drops Adds after ShutDown, so the ledger does too.
 func TestWrappedQueue_AddAfterShutDownIsNotOwed(t *testing.T) {
 	wq := newWrappedQueue(workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]()))
@@ -259,5 +284,8 @@ func TestWrappedQueue_AddAfterShutDownIsNotOwed(t *testing.T) {
 	wq.AddAfter("key3", time.Hour)
 	if !wq.isIdle() {
 		t.Fatal("expected idle: a shut-down queue owes no work")
+	}
+	if wq.pendingRequeues().pending {
+		t.Fatal("expected no pending requeues after ShutDown")
 	}
 }

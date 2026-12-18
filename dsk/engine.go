@@ -721,6 +721,13 @@ func (e *engine) waitForPendingRVs(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// deliverableLen returns the number of buffered events a Tick would deliver.
+func (e *engine) deliverableLen() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.buffer)
+}
+
 // snapshot returns a copy of the buffered events.
 func (e *engine) snapshot() []pendingEvent {
 	e.mu.Lock()
@@ -903,7 +910,7 @@ func describeQueues(queues []tickableQueue, owes func(tickableQueue) bool) strin
 // draining it and no Add or Get during the last tick's window, to avoid
 // hanging on items that are never dequeued. See wrappedQueue.waitForIdle.
 //
-// Called by TickUntilSteady after each tick and before IsSteady.
+// Called by TickUntilSteady and Advance after each tick and before IsSteady.
 // Not called from flush() directly, which allows tests that drain the queue
 // manually after Tick() to proceed without blocking.
 func (e *engine) waitForQueuesIdle(ctx context.Context) error {
@@ -952,4 +959,16 @@ func (e *engine) unsteadiness() string {
 	busy := describeQueues(e.queues, func(q tickableQueue) bool { return !q.isIdle() })
 	return fmt.Sprintf("buffered=%d pendingRVs=%v pendingAnyEvent=%v busy queues=%s",
 		len(e.buffer), e.pendingRVs, e.pendingAnyEvent, busy)
+}
+
+// pendingRequeues merges the delayed-requeue status of all registered queues.
+// Acquires engine.mu then each queue's mu, per the lock ordering above.
+func (e *engine) pendingRequeues() requeueStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var s requeueStatus
+	for _, q := range e.queues {
+		s = s.merge(q.pendingRequeues())
+	}
+	return s
 }

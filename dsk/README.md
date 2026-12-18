@@ -21,6 +21,8 @@ Some classes of controller bugs are hard to test with standard approaches:
 - **Ordering races**: `Buffer()` returns pending events as a slice; tests can
   deliver them in any order, or use a property-testing library to enumerate
   the permutations.
+- **Delayed requeues**: a controller that requeues after five minutes or an
+  hour does its work then, and a test cannot wait that long.
 
 DSK makes these testable:
 
@@ -30,6 +32,9 @@ DSK makes these testable:
    plain slice; `Flush()` delivers any subset. Test both orderings
    explicitly, or feed the slice to a property testing library to generate
    all permutations.
+3. **Virtual time**: inside a `testing/synctest` bubble, `Advance(time.Hour)`
+   runs an hour of the controller's life in milliseconds, and every requeue
+   fires at its deadline, in order.
 
 ## How it works
 
@@ -90,7 +95,7 @@ go test -tags dsk ./...
 
 ## Quick start
 
-The examples are in [example_test.go](example_test.go). They share one small
+The examples are in [example_test.go](example_test.go). Most share one small
 controller, `startSettingsController`: it gives each Widget (the stand-in
 custom resource from `internal/widget`) a ConfigMap, `<name>-settings`, that
 holds its replica count. It watches Widgets and ConfigMaps through an
@@ -207,6 +212,108 @@ second, _ := q.Get()
 For an informer built another way, call `d.WrapInformer` on it before adding
 handlers.
 
+## Requeues and virtual time
+
+`IsSteady()` cannot see a requeue that waits in the delaying queue
+(`AddAfter` with a positive duration, or `AddRateLimited`). DSK records
+those requeues. `HasPendingRequeues()` separates "steady" from "steady until
+a requeue fires", and `NextRequeue()` returns the time until the earliest
+requeue whose deadline DSK knows. `Advance(dur)` moves a `testing/synctest`
+bubble's clock forward by `dur`, and stops at each known requeue deadline on
+the way to wait for the reconciles it causes.
+
+`TestExample_Advance` runs `startController`, whose worker calls the
+reconcile it is given and queues the name again after the duration that
+reconcile returns, as `queue.RequeueAfter` does. Every pass asks to run
+again in five minutes:
+
+```go
+synctest.Test(t, func(t *testing.T) {
+	d := dsk.New(t)
+	client := newClient(t, d)
+	var passes []time.Time
+	startController(t, d, client, func(string) (requeueAfter time.Duration) {
+		passes = append(passes, time.Now())
+		return 5 * time.Minute
+	})
+
+	create(t, client, widget.GVR, newWidget("web", 1))
+	d.TickUntilSteady(1)
+
+	// IsSteady cannot see a requeue that is not due yet. NextRequeue can.
+	if next, ok := d.NextRequeue(); !ok || next != 5*time.Minute {
+		t.Fatalf("NextRequeue() = %v, %v; want 5m0s, true", next, ok)
+	}
+
+	// Advance stops at each requeue's deadline and waits for its pass.
+	// The twelve minutes are the bubble's, and take no real time.
+	d.Advance(12 * time.Minute)
+
+	// Each pass ran five minutes after the one before.
+	sinceFirst := make([]time.Duration, 0, len(passes))
+	for _, p := range passes {
+		sinceFirst = append(sinceFirst, p.Sub(passes[0]))
+	}
+	want := []time.Duration{0, 5 * time.Minute, 10 * time.Minute}
+	if !slices.Equal(sinceFirst, want) {
+		t.Fatalf("web was reconciled at %v after its first pass, want %v", sinceFirst, want)
+	}
+	// Steady, with the pass at 15m still to come.
+	if !d.IsSteady() || !d.HasPendingRequeues() {
+		t.Fatal("want steady with a requeue pending")
+	}
+})
+```
+
+The test takes well under a second of real time. When `Advance` returns, the
+pass at 10m has finished, so the test reads `passes` without a lock or a
+poll.
+
+To run every pending requeue in turn, pair `NextRequeue` with `Advance`:
+
+```go
+for d.HasPendingRequeues() {
+	dur, ok := d.NextRequeue()
+	if !ok {
+		t.Fatal("requeue with no known deadline; Advance by the limiter's delay")
+	}
+	d.Advance(dur)
+}
+```
+
+`Advance` settles first: it ticks and waits for the queues to go idle, and
+repeats until no watch event is buffered. Then, while a known deadline falls
+before the end of `dur`, it sleeps to that deadline with `synctest.Sleep`,
+which fires the due timers so the requeues surface and are reconciled, and
+settles again. Last, it sleeps to the end of `dur` and settles once more. The
+end is fixed when `Advance` starts, so `Advance` returns exactly `dur` later
+unless a settle itself runs past that point. Because it settles at each
+deadline, each requeued reconcile reads a cache that holds the writes of the
+reconciles before it.
+
+`Advance` must run inside a `testing/synctest` bubble, and calls `tb.Fatal`
+otherwise. The bubble has these requirements:
+
+- Call `dsk.New` with the bubble's `t`. DSK's watch drain goroutines select
+  on `tb.Context().Done()`. A context from outside the bubble never blocks
+  durably, so `synctest.Sleep` never returns. `New` with an outer `t` still
+  works for `Tick`, `Flush` and `WaitForEvents`, but not for `Advance`.
+- Create the work queues and start the controllers inside the bubble, so
+  their timers use the bubble's clock.
+- Every goroutine in the bubble must eventually block durably. Network I/O
+  does not, so use fake clients. `DynamicFromConfig` and `TypedFromConfig`
+  with an open watch do not work with `Advance`.
+- Call `dsk.LogErrorHandlers(t)` if anything in the bubble may call
+  `utilruntime.HandleError` (see [Core API](#core-api)).
+
+On a queue built by `NewRateLimitingQueue`, DSK knows the delay of each
+`AddRateLimited`, and `NextRequeue()` and `Advance` count it. On a wrapped
+queue (`WrapQueue`, `WrapTypedQueue`), the rate limiter picks the delay where
+DSK cannot see it. Those requeues count in `HasPendingRequeues()` until their
+item is next dequeued, but `NextRequeue()` ignores them and `Advance` does
+not stop for them. Advance by a duration that covers the limiter's delay, or
+use `NewRateLimitingQueue`.
+
 ## Core API
 
 ### `DSK`
@@ -232,12 +339,16 @@ d.Tick()                                // flush all buffered events (= Flush(Bu
 d.Ticks(n)                              // Tick n times
 d.TickUntilSteady(n)                    // Tick up to n times; tb.Fatal if not steady
 ok  := d.IsSteady()                     // true when buffer empty and all queues idle
+ok  := d.HasPendingRequeues()           // true when an AddAfter/AddRateLimited requeue has not fired yet
+dur, ok := d.NextRequeue()              // time until the earliest requeue with a known deadline
+d.Advance(dur)                          // synctest only: move virtual time by dur, settling at each requeue deadline
 ```
 
 `NewRateLimitingQueue` is the DSK counterpart of
 `workqueue.NewTypedRateLimitingQueueWithConfig`; `cfg.DelayingQueue` and
 `cfg.Clock` must be nil. Because DSK builds the queue, it sees every item
-enter it, including requeues that come due. A wrapped queue does not.
+enter it, including requeues that come due, and the delay of each
+`AddRateLimited`. A wrapped queue sees neither.
 Register all queues before the first `Tick` or `Flush`.
 
 Every wait that can hang (for the watch events that writes owe, for informer
@@ -426,7 +537,14 @@ Notes:
   there is nothing new to deploy or configure.
 - **`IsSteady()` ignores the delay heap.** `Len()` does not count items
   queued via `AddRateLimited` or `AddAfter(d > 0)` until they leave the delay
-  heap, so `IsSteady()` can be true while a requeue is still due.
+  heap, so `IsSteady()` can be true while a requeue is still due. Check
+  `HasPendingRequeues()` too, and use `Advance` inside a `testing/synctest`
+  bubble to fire the requeue (see
+  [Requeues and virtual time](#requeues-and-virtual-time)).
+- **Rate-limited delays on wrapped queues are not known.** On a queue built
+  by `NewRateLimitingQueue`, `NextRequeue()` reports `AddRateLimited`
+  deadlines. On a wrapped queue it reports only `AddAfter` deadlines, because
+  the rate limiter picks the `AddRateLimited` delay where DSK cannot see it.
 - **No-op writes over HTTP.** A real cluster sends no watch event for a write
   that changes nothing, but on the transport path DSK still expects one.
   `Tick`, `Buffer` and `Step` wait for it until the wait budget runs out,
