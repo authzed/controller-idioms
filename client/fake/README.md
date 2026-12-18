@@ -6,6 +6,7 @@ Enhanced fake dynamic client for testing Kubernetes controllers with Custom Reso
 
 - **Server-Side Apply**: Full field management, merged by the Kubernetes OpenAPI schema and CRD schemas
 - **Strategic Merge Patch**: For kinds with a Go type in the scheme; 415 for CRD resources, as on a real API server
+- **API Server Semantics** (opt-in): resourceVersions, UIDs, generation, conflicts, status split and no-op writes
 - **CRD Support**: Automatic registration and schema validation
 - **Multi-Version CRDs**: Support for CRDs with multiple API versions
 - **Embedded CRDs**: Load CRDs from `go:embed` byte data
@@ -78,6 +79,7 @@ Main constructor with functional options:
 - `WithCustomGVRMappings(mappings)` - Custom GVR to ListKind mappings
 - `WithOpenAPISpec(path)` - Custom OpenAPI spec file
 - `WithObjects(objects...)` - Initial objects in the client
+- `WithAPIServerSemantics()` - Write bookkeeping of a real API server (see the `WithAPIServerSemantics` doc comment)
 
 ### Other Constructors
 

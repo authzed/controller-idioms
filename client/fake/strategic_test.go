@@ -122,7 +122,7 @@ func gadgetParts(t *testing.T, u *unstructured.Unstructured) []any {
 // The API server serves a CRD's resources with JSON patch, merge patch and
 // apply only (apiextensions-apiserver customresource_handler.go): a strategic
 // merge patch is a 415, even when the client's scheme has a Go type for the
-// kind. The fake rejects it for resources registered as CRDs.
+// kind. Both modes of the fake reject it for resources registered as CRDs.
 func TestStrategicMergePatchOnCRDIsUnsupported(t *testing.T) {
 	crd := &apiextensionsv1.CustomResourceDefinition{
 		ObjectMeta: metav1.ObjectMeta{Name: "gadgets.example.com"},
@@ -140,7 +140,8 @@ func TestStrategicMergePatchOnCRDIsUnsupported(t *testing.T) {
 		},
 	}
 	for name, mode := range map[string][]ClientOption{
-		"default": nil,
+		"default":   nil,
+		"apiserver": {WithAPIServerSemantics()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts := append([]ClientOption{WithCRDs(crd), WithObjects(gadgetSeed())}, mode...)
@@ -167,7 +168,8 @@ func TestStrategicMergePatchOnCRDIsUnsupported(t *testing.T) {
 // merges the list by its merge key.
 func TestStrategicMergePatchOnNonCRDCustomKind(t *testing.T) {
 	for name, mode := range map[string][]ClientOption{
-		"default": nil,
+		"default":   nil,
+		"apiserver": {WithAPIServerSemantics()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts := append([]ClientOption{
