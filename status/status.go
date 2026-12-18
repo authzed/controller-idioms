@@ -54,12 +54,39 @@ type box struct {
 	mutations []mutation
 	// written are mutations a Flush already patched; later writes build on them.
 	written []mutation
+	// rv, when rvSet, is the resourceVersion a step's own write produced
+	// (see Wrote); the next status write uses it as its precondition.
+	rv    string
+	rvSet bool
 }
 
 func (b *box) append(m mutation) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.mutations = append(b.mutations, m)
+}
+
+func (b *box) wrote(rv string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rv, b.rvSet = rv, true
+}
+
+// resourceVersion returns the resourceVersion recorded by Wrote, if any.
+func (b *box) resourceVersion() (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rv, b.rvSet
+}
+
+// usedResourceVersion forgets rv once a status write has moved the live
+// resourceVersion past it, unless a later Wrote replaced it meanwhile.
+func (b *box) usedResourceVersion(rv string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rvSet && b.rv == rv {
+		b.rv, b.rvSet = "", false
+	}
 }
 
 func (b *box) snapshot() []mutation {
@@ -191,13 +218,46 @@ func record(ctx context.Context, m mutation, what string) {
 // recordIn appends m to the box under key: boxKey for the nearest Batched
 // extent, or a Handle's own key for that Handle's extent.
 func recordIn(ctx context.Context, key *ctxkey.Key[*box], m mutation, what string) {
+	if b, ok := boxIn(ctx, key, what); ok {
+		b.append(m)
+	}
+}
+
+// boxIn returns the box under key, reporting via utilruntime.HandleError
+// when there is none.
+func boxIn(ctx context.Context, key *ctxkey.Key[*box], what string) (*box, bool) {
 	b, ok := key.Value(ctx)
 	if !ok || b == nil {
 		utilruntime.HandleError(fmt.Errorf(
 			"%s called outside a status.Batched extent; dropped", what))
-		return
+		return nil, false
 	}
-	b.append(m)
+	return b, true
+}
+
+// Wrote records that a step wrote the enclosing Batched extent's object
+// itself (for example, to apply a label) and that the write returned
+// resourceVersion. The extent's next status write sends resourceVersion as
+// its precondition instead of the entry object's: the step's write made that
+// one stale, so sending it would make the status write conflict. Call Wrote
+// after each such write; the latest call wins. A status write uses it once:
+// that write moves the live resourceVersion again, so later writes send
+// none, as after a Flush. Wrote(ctx, "") makes the next status write send
+// no resourceVersion, so it is not conditional.
+//
+// Wrote records into the innermost Batched extent. When extents are nested,
+// a step that wrote an outer extent's object must call that object's
+// Handle.Wrote instead: recorded in the inner extent, the resourceVersion of
+// another object would make the inner status write conflict on every pass.
+// See Set for out-of-extent behavior.
+func Wrote(ctx context.Context, resourceVersion string) {
+	wroteIn(ctx, boxKey, resourceVersion, "status.Wrote")
+}
+
+func wroteIn(ctx context.Context, key *ctxkey.Key[*box], resourceVersion, what string) {
+	if b, ok := boxIn(ctx, key, what); ok {
+		b.wrote(resourceVersion)
+	}
 }
 
 // Set records that conditionType should be set to cond when the enclosing
@@ -292,12 +352,20 @@ func write[K Object](ctx context.Context, b *box, object typedctx.MustValueConte
 		return nil
 	}
 	cp.SetManagedFields(nil)
-	if len(written) > 0 {
+	rv, rvSet := b.resourceVersion()
+	switch {
+	case rvSet:
+		// A step's own write produced rv; it is the live resourceVersion.
+		cp.SetResourceVersion(rv)
+	case len(written) > 0:
 		// An earlier write moved the live resourceVersion past the entry object's.
 		cp.SetResourceVersion("")
 	}
 	if err := patchStatus(ctx, cp); err != nil {
 		return err
+	}
+	if rvSet {
+		b.usedResourceVersion(rv)
 	}
 	b.markWritten(pending)
 	return nil
@@ -439,8 +507,8 @@ func Batched[K Object](
 // batched is Batched, with the extent's box also bound under own when own
 // is not nil (a Handle's extent), so the Handle finds its own box even
 // inside another object's extent. boxKey is always bound, so the
-// package-level Set, Remove, Update, Pending and Flush keep working inside a
-// Handle's extent.
+// package-level Set, Remove, Update, Pending, Wrote and Flush keep working
+// inside a Handle's extent.
 func batched[K Object](
 	object typedctx.MustValueContext[K],
 	patchStatus func(context.Context, K) error,
