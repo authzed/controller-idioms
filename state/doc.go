@@ -1,5 +1,11 @@
-// Package state provides a continuation-passing style framework for building
-// composable state machines and processing pipelines.
+// Package state lets a controller write a reconcile pass as a list of named
+// steps, so its decisions (continue, finish, requeue) read top to bottom
+// instead of hiding in return statements and next calls.
+//
+// Example shows a pass of three steps, fetch, validate and apply, in which
+// validate ends the pass early with Exit when its input is invalid. Every
+// step built from a function is a state named after that function, so
+// middleware and traces see fetch, validate and apply by name.
 //
 // # Core Concepts
 //
@@ -132,12 +138,15 @@
 //   - Do(fn ContextFunc) - Lift a work function into a pipeline step
 //   - Continue(ctx, next) - Run the next step if it exists and context is not cancelled
 //   - WithErrorHandler(ctx, handler) - Set an error handler for cancelled contexts
+//   - Exit(ctx, ...steps) - End the pass from inside a step, after running steps
 //   - Terminal - Stop pipeline execution
 //   - Noop - Continue to next step without doing anything
 //
 // Composition Operators:
 //   - Sequence(...steps) - Execute steps sequentially
 //   - Parallel(...steps) - Execute steps concurrently
+//   - ForEach(items, step) - One step per item of a slice or iter.Seq, in order
+//   - When(predicate, step, ...more) - Run steps only when predicate holds
 //   - Decision(predicate, ifTrue, ifFalse) - Binary branching (if/else)
 //   - Enum(selector, cases, default) - Multi-way branching on comparable types
 //   - Switch(selector, cases, default) - Multi-way branching on strings
@@ -412,18 +421,19 @@
 //
 // # Integration with Queue Operations
 //
-// The state package works seamlessly with the existing queue operations:
+// The queue package's operations are steps, so every way out of a pass is
+// named where the decision is made:
 //
 //	import "github.com/authzed/controller-idioms/queue"
 //
-//	validationStep := state.Do(func(ctx context.Context) context.Context {
+//	validationStep := state.NewStepFunc(func(ctx context.Context, next state.Step) state.Step {
 //	    if err := validateResource(ctx); err != nil {
-//	        queue.NewQueueOperationsCtx().RequeueErr(ctx, err)
-//	        return ctx
+//	        return state.Exit(ctx, queue.RequeueErr(err))
 //	    }
-//	    // Continue processing...
-//	    return ctx
+//	    return state.Continue(ctx, next)
 //	})
+//
+//	pass := state.Sequence(validationStep, reconcile, queue.Done)
 //
 // The continuation-passing style provides a clean, functional approach to
 // building complex state machines.

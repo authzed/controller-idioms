@@ -35,8 +35,10 @@ func TestLogUnnamedStepLogsEmptyName(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	ctx := state.WithAmbientMiddleware(t.Context(), middleware.Log(logger))
+	// A raw NewStep: constructors such as Do name their step after the
+	// function they wrap.
 	state.Run(ctx, state.AmbientDispatch(
-		state.Do(func(ctx context.Context) context.Context { return ctx }),
+		func(next state.Step) state.Step { return next },
 	))
 
 	var entry map[string]any

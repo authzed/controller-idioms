@@ -67,7 +67,8 @@ type ContextFunc func(context.Context) context.Context
 type NewStep func(next Step) Step
 
 // Middleware is an opaque, immutable stack of paired before/after hooks that
-// dispatch applies around each step. The zero value is the identity
+// is applied around each step: each named state applies the ambient stack
+// around itself, and dispatch applies it around other steps. The zero value is the identity
 // middleware, and Compose makes Middleware a monoid.
 //
 // Middleware is sealed: the only constructors are the hook generators —
@@ -393,10 +394,10 @@ func (m Middleware) Wrap(step NewStep) NewStep {
 		steps := make([]NewStep, 0, len(m.hooks)+1)
 		for _, h := range m.hooks {
 			if h.before != nil {
-				steps = append(steps, Do(h.before))
+				steps = append(steps, do(h.before))
 			}
 		}
-		return Sequence(append(steps, step)...)
+		return sequence(append(steps, step)...)
 	}
 	hooks := m.hooks
 	return func(next Step) Step {
@@ -509,6 +510,9 @@ func AmbientMiddleware(ctx context.Context) Middleware {
 // WithAmbientMiddleware composes mw into the ambient middleware stack and
 // returns an updated context. The first-registered middleware is outermost.
 // Passing the zero Middleware is a no-op.
+//
+// The stack fires around every named state that runs under the returned
+// context (see AmbientDispatch for steps that are not states).
 func WithAmbientMiddleware(ctx context.Context, mw Middleware) context.Context {
 	if mw.IsZero() {
 		return ctx
@@ -534,24 +538,30 @@ func WithoutAmbientMiddleware(ctx context.Context) context.Context {
 var _ ContextFunc = WithoutAmbientMiddleware
 
 // AmbientDispatch wraps each step so that ambient middleware registered in
-// context fires around every step as the pipeline executes. It is the opt-in
-// mechanism for ambient middleware support:
+// context fires around it as the pipeline executes:
 //
 //	state.Run(ctx, state.AmbientDispatch(a, b, c))
 //
+// Most steps do not need it. Every named state brackets itself: a step built
+// by Do, NewStepFunc, NewTerminalStepFunc, Decision, Enum or Named from a
+// named function (or a closure inside one) applies the ambient middleware
+// around itself wherever it sits, with no dispatch. AmbientDispatch is for
+// the steps that are not states of their own: raw NewStep and StepFunc
+// closures, Step values of your own types, and steps built from
+// package-level function literals, which have no name.
+//
 // Each step argument is wrapped individually — middleware fires once per step,
-// not once for the whole group. Middleware registered via WithAmbientMiddleware
-// before Run applies to all steps. Middleware registered mid-pipeline (inside a
-// step) applies to all subsequent steps in the same AmbientDispatch call.
+// not once for the whole group. A step that is a state of its own enters the
+// bracket dispatch opened for it instead of opening a second one, so
+// AmbientDispatch(Do(f)) fires middleware once. Middleware registered via
+// WithAmbientMiddleware before Run applies to all steps. Middleware registered
+// mid-pipeline (inside a step) applies to all subsequent steps.
 //
-// AmbientDispatch works for any NewStep, including raw StepFunc closures and
-// struct method steps — no special constructor is required.
-//
-// Composite steps are opaque to it: a Sequence or Parallel passed to
-// AmbientDispatch is one step, so middleware fires once around the whole group
-// rather than once per inner step. Parallel additionally dispatches into its own
-// branches, so under AmbientDispatch a Parallel fires middleware once for the
-// group and once more inside each branch.
+// A Sequence is not a state: passed to AmbientDispatch, it is one bracket,
+// and the named states inside it nest their own brackets within it. Parallel
+// additionally dispatches into its own branches, so under AmbientDispatch a
+// Parallel fires middleware once for the group and once more inside each
+// branch.
 func AmbientDispatch(steps ...NewStep) NewStep {
 	return func(outerNext Step) Step {
 		// Build the chain right-to-left. Each step's "next" is the already-dispatch-
@@ -560,8 +570,13 @@ func AmbientDispatch(steps ...NewStep) NewStep {
 		// is inert when nothing is registered.
 		current := outerNext
 		for _, step := range slices.Backward(steps) {
-			s := step
-			n := current
+			// The bracket is offered to the step it was opened for, so a step
+			// that is a state of its own enters it rather than nesting a
+			// second bracket inside it.
+			s := NewStep(func(next Step) Step {
+				return StepFunc(func(ctx context.Context) Step { return step(next).Run(markFresh(ctx)) })
+			})
+			n := clearing(current)
 			current = StepFunc(func(ctx context.Context) Step {
 				return AmbientMiddleware(ctx).Wrap(s)(n).Run(ctx)
 			})
@@ -577,9 +592,10 @@ func AmbientDispatch(steps ...NewStep) NewStep {
 // Dispatch is a plain step transformer, not a Middleware: it is part of the
 // interpreter that applies Middleware, one level up from the sealed type.
 //
-// Parallel already applies it to its own branches, so most code never needs it
-// directly. Reach for it when writing a combinator of your own that crosses a
-// goroutine boundary.
+// Named states bracket themselves and Parallel already applies it to its own
+// branches, so most code never needs it directly. Reach for it to bring an
+// unnamed or raw step under the ambient middleware, or when writing a
+// combinator of your own that crosses a goroutine boundary.
 //
 // Like AmbientDispatch, Dispatch is inert when no middleware is registered.
 func Dispatch(step NewStep) NewStep { return AmbientDispatch(step) }
@@ -622,19 +638,11 @@ func CapturedStepName(ctx context.Context) string {
 // available to middleware via StepName(ctx).
 //
 // Named is entirely optional — pipelines behave identically without it.
+//
+// Named makes step a state called name, replacing the name step would
+// synthesize for itself.
 func Named(name string, step NewStep) NewStep {
-	return func(next Step) Step {
-		return StepFunc(func(ctx context.Context) Step {
-			ctx = stepNameKey.Set(ctx, name)
-			// Fill the capture slot (if a middleware allocated one). First
-			// writer wins, so an outer Named is recorded over any nested ones,
-			// and concurrent Named branches do not race.
-			if slot, ok := stepNameCaptureKey.Value(ctx); ok && slot != nil {
-				slot.CompareAndSwap(nil, &name)
-			}
-			return step(next).Run(ctx)
-		})
-	}
+	return asState(name, true, step)
 }
 
 // Step converts a NewStep to a Step by calling it with nil as the next step.
@@ -652,6 +660,10 @@ func (ns NewStep) Step() Step {
 //	    })
 //	}
 func NewStepFunc(fn func(ctx context.Context, next Step) Step) NewStep {
+	return asState(funcName(fn), false, stepFunc(fn))
+}
+
+func stepFunc(fn func(ctx context.Context, next Step) Step) NewStep {
 	return func(next Step) Step {
 		return StepFunc(func(ctx context.Context) Step {
 			return fn(ctx, next)
@@ -669,7 +681,11 @@ func NewStepFunc(fn func(ctx context.Context, next Step) Step) NewStep {
 //	    queue.NewQueueOperationsCtx().Done(ctx)
 //	})
 func NewTerminalStepFunc(fn func(ctx context.Context)) NewStep {
-	return NewStepFunc(func(ctx context.Context, _ Step) Step {
+	return asState(funcName(fn), false, terminalStepFunc(fn))
+}
+
+func terminalStepFunc(fn func(ctx context.Context)) NewStep {
+	return stepFunc(func(ctx context.Context, _ Step) Step {
 		fn(ctx)
 		return nil
 	})
@@ -738,22 +754,40 @@ func Continue(ctx context.Context, next Step) Step {
 }
 
 // Terminal creates a step that terminates the pipeline.
-var Terminal = NewTerminalStepFunc(func(context.Context) {})
+var Terminal = terminalStepFunc(func(context.Context) {})
 
 // Noop creates a step that does nothing and continues to the next step.
-var Noop = NewStepFunc(Continue)
+var Noop = stepFunc(Continue)
 
 // Do lifts a ContextFunc into a pipeline step.
 // This is the primary way to add work to a pipeline.
 func Do(fn ContextFunc) NewStep {
-	return NewStepFunc(func(ctx context.Context, next Step) Step {
+	return asState(funcName(fn), false, do(fn))
+}
+
+func do(fn ContextFunc) NewStep {
+	return stepFunc(func(ctx context.Context, next Step) Step {
 		return Continue(fn(ctx), next)
 	})
 }
 
 // Sequence composes multiple NewStep functions into a sequential pipeline.
 // Each step in the sequence executes in order with proper context threading.
+//
+// A Sequence is not a state. Given a bracket of its own (by Dispatch or
+// Named), it keeps the bracket, so its steps nest inside it.
 func Sequence(steps ...NewStep) NewStep {
+	seq := sequence(steps...)
+	return func(next Step) Step {
+		chain := seq(next)
+		if chain == nil {
+			return nil
+		}
+		return StepFunc(func(ctx context.Context) Step { return chain.Run(clearFresh(ctx)) })
+	}
+}
+
+func sequence(steps ...NewStep) NewStep {
 	return func(next Step) Step {
 		if len(steps) == 0 {
 			if next != nil {
@@ -854,15 +888,18 @@ func (p *ParallelStep) Run(ctx context.Context) Step {
 }
 
 // Decision creates a conditional step that chooses between two paths.
+//
+// The decision is a state named after its predicate, with a question mark;
+// the branch it takes runs inside it.
 func Decision(predicate func(context.Context) bool, trueHandler, falseHandler NewStep) NewStep {
-	return func(next Step) Step {
+	return asState(questionName(predicate), false, func(next Step) Step {
 		return &DecisionStep{
 			predicate:    predicate,
 			trueHandler:  trueHandler,
 			falseHandler: falseHandler,
 			next:         next,
 		}
-	}
+	})
 }
 
 // DecisionStep implements conditional execution.
@@ -885,18 +922,44 @@ func (d *DecisionStep) Run(ctx context.Context) Step {
 }
 
 // When creates a conditional step with only a true branch.
-// If the predicate returns true, the trueHandler is executed and the pipeline terminates.
+// If the predicate returns true, the true branch runs, then continues to the
+// next step unless it ends the pass.
 // If the predicate returns false, execution continues to the next step.
 //
-// This is equivalent to Decision(predicate, trueHandler, Noop) but more readable
-// when there is no meaningful false branch:
+// The true branch is trueHandler followed by any more steps, in order, so a
+// branch that does two things needs no Sequence of its own:
 //
-//	state.When(
-//	    func(ctx context.Context) bool { return !resourceReady(ctx) },
-//	    queue.RequeueAfter(30 * time.Second),
+//	state.When(isDeleting,
+//	    cleanup,
+//	    queue.Done,
 //	)
-func When(predicate func(context.Context) bool, trueHandler NewStep) NewStep {
+//
+// This is equivalent to Decision(predicate, Sequence(trueHandler, more...), Noop)
+// but more readable when there is no meaningful false branch.
+func When(predicate func(context.Context) bool, trueHandler NewStep, more ...NewStep) NewStep {
+	if len(more) > 0 {
+		trueHandler = Sequence(append([]NewStep{trueHandler}, more...)...)
+	}
 	return Decision(predicate, trueHandler, Noop)
+}
+
+// Exit ends the pass from inside a step: it runs steps in order and stops
+// there, without continuing to the step's next. A step that cannot go on
+// returns it:
+//
+//	if err != nil {
+//	    return state.Exit(ctx, recordFailure, queue.RequeueErr(err))
+//	}
+func Exit(ctx context.Context, steps ...NewStep) Step {
+	exit := Sequence(steps...)
+	if len(steps) == 1 {
+		exit = steps[0]
+	}
+	s := exit.Step()
+	if s == nil {
+		return nil
+	}
+	return s.Run(ctx)
 }
 
 // Enum creates a multi-way branching step based on a selector function.
@@ -907,14 +970,14 @@ func Enum[T comparable](
 	cases map[T]NewStep,
 	defaultHandler NewStep,
 ) NewStep {
-	return func(next Step) Step {
+	return asState(questionName(selector), false, func(next Step) Step {
 		return &EnumStep[T]{
 			selector:       selector,
 			cases:          cases,
 			defaultHandler: defaultHandler,
 			next:           next,
 		}
-	}
+	})
 }
 
 // EnumStep implements multi-way branching based on enum values.

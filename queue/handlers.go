@@ -31,7 +31,7 @@
 //     riskyOperation := state.NewStepFunc(func(ctx context.Context, next state.Step) state.Step {
 //     result, err := doSomethingRisky()
 //     if err != nil {
-//     return queue.RequeueErr(err).Step().Run(ctx)  // Handle error inline
+//     return state.Exit(ctx, queue.RequeueErr(err))  // Handle error inline
 //     }
 //     // Store result and continue
 //     ctx = context.WithValue(ctx, "result", result)
@@ -67,9 +67,9 @@ import (
 //	  processResource,
 //	  queue.Done, // Stop here - processing complete
 //	)
-var Done = state.NewTerminalStepFunc(func(ctx context.Context) {
+var Done = state.Named("Done", state.NewTerminalStepFunc(func(ctx context.Context) {
 	NewQueueOperationsCtx().Done(ctx)
-})
+}))
 
 // Requeue is a handler that requeues the current key rate-limited and terminates the pipeline.
 // Consecutive requeues of the same key back off exponentially; to poll at a
@@ -83,9 +83,9 @@ var Done = state.NewTerminalStepFunc(func(ctx context.Context) {
 //	  continueProcessing,
 //	  queue.Requeue, // Not ready - try again, backing off
 //	)
-var Requeue = state.NewTerminalStepFunc(func(ctx context.Context) {
+var Requeue = state.Named("Requeue", state.NewTerminalStepFunc(func(ctx context.Context) {
 	NewQueueOperationsCtx().Requeue(ctx)
-})
+}))
 
 // RequeueAfter creates a handler that requeues the current key after the specified duration
 // and terminates the pipeline.
@@ -113,7 +113,7 @@ func RequeueAfter(duration time.Duration) state.NewStep {
 //	validateInput := state.NewStepFunc(func(ctx context.Context, next state.Step) state.Step {
 //	    obj := getObjectFromContext(ctx)
 //	    if err := validate(obj); err != nil {
-//	        return queue.RequeueErr(fmt.Errorf("validation failed: %w", err)).Step().Run(ctx)
+//	        return state.Exit(ctx, queue.RequeueErr(fmt.Errorf("validation failed: %w", err)))
 //	    }
 //	    return state.Continue(ctx, next)
 //	})
@@ -135,21 +135,20 @@ func RequeueErr(err error) state.NewStep {
 // and terminates the pipeline.
 // This checks if the error contains retry information from the API server and requeues
 // accordingly, equivalent to calling queue.NewQueueOperationsCtx().RequeueAPIErr(ctx, err).
+// It requeues after the server's suggested delay if there is one and
+// rate-limited otherwise; it never marks the key done.
 //
 // Usage - return directly from within a step when error occurs:
 //
 //	callKubernetesAPI := state.NewStepFunc(func(ctx context.Context, next state.Step) state.Step {
 //	    result, err := clientset.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
 //	    if err != nil {
-//	        return queue.RequeueAPIErr(err).Step().Run(ctx) // execute inline, terminating the pipeline
+//	        return state.Exit(ctx, queue.RequeueAPIErr(err)) // execute inline, terminating the pipeline
 //	    }
 //	    // Store result in context and continue
 //	    ctx = context.WithValue(ctx, "deployment", result)
 //	    return state.Continue(ctx, next)
 //	})
-//
-// Note: .Step() is equivalent to calling the NewStep with nil: queue.RequeueAPIErr(err)(nil)
-// but is more readable and explicit about the conversion.
 //
 // This pattern keeps errors local to where they occur, avoiding the need to store
 // errors in context or check them in Decision branches.
