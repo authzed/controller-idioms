@@ -21,6 +21,7 @@ import (
 	"github.com/authzed/ctxkey"
 
 	"github.com/authzed/controller-idioms/component"
+	"github.com/authzed/controller-idioms/idiomtest"
 	"github.com/authzed/controller-idioms/queue"
 	"github.com/authzed/controller-idioms/resource"
 	"github.com/authzed/controller-idioms/state"
@@ -94,7 +95,7 @@ func (h fixedHash) MustValue(context.Context) string { return string(h) }
 var ctxCurrent = ctxkey.New[*batchv1.Job]()
 
 type harness struct {
-	f     *fixture
+	f     *idiomtest.Fixture
 	gate  *Gate
 	build func(context.Context) (*applybatchv1.JobApplyConfiguration, error)
 	// done is what the gate's done func reports.
@@ -111,7 +112,7 @@ type harness struct {
 
 func newHarness(t *testing.T, objs ...runtime.Object) *harness {
 	t.Helper()
-	f := newFixture(t, testScheme(t), objs...)
+	f := idiomtest.New(t, idiomtest.WithScheme(testScheme(t)), idiomtest.WithObjects(objs...))
 	jobs := f.NewResource[*batchv1.Job, *applybatchv1.JobApplyConfiguration](testConv, jobsGVR,
 		func(nn types.NamespacedName) *applybatchv1.JobApplyConfiguration {
 			return applybatchv1.Job(nn.Name, nn.Namespace)
@@ -142,7 +143,7 @@ func (h *harness) record(name string) state.NewStep {
 }
 
 // runGate runs the gate around one step that records it ran.
-func (h *harness) runGate() result {
+func (h *harness) runGate() idiomtest.Result {
 	next := state.Do(func(ctx context.Context) context.Context {
 		h.nextRan = true
 		h.order = append(h.order, "next")
@@ -158,7 +159,7 @@ func (h *harness) runGate() result {
 }
 
 // runCleanup reaches the cleanup with done reporting true.
-func (h *harness) runCleanup() result {
+func (h *harness) runCleanup() idiomtest.Result {
 	h.done = true
 	return h.runGate()
 }
@@ -222,9 +223,9 @@ func TestGateDoneRunsStepsWithoutJob(t *testing.T) {
 }
 
 // A Job left running for a hash the target moved away from is deleted once
-// the guarded steps run, even when done let them run without a Job.
-// Before Around, only the run path deleted such Jobs, so a config reverted
-// mid-run left the old Job running for good.
+// the guarded steps run, even when done let them run without a Job, so a
+// config reverted while its Job runs does not leave that Job running for
+// good.
 func TestAroundDeletesRunningJobForAnotherHash(t *testing.T) {
 	h := newHarness(t, newJob("stale", "other", ""))
 	h.done = true
