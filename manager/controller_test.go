@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	ctrlmanageropts "k8s.io/controller-manager/options"
 	"k8s.io/klog/v2/textlogger"
 
@@ -48,6 +49,53 @@ func ExampleNewOwnedResourceController() {
 	_ = mgr.Start(ctx, readyc, controller)
 	<-readyc
 	// Output:
+}
+
+func newTestOwnedController(opts ...OwnedResourceControllerOption) *OwnedResourceController {
+	gvr := schema.GroupVersionResource{Group: "example.com", Version: "v1", Resource: "mytypes"}
+	return NewOwnedResourceController(textlogger.NewLogger(textlogger.NewConfig()), "my-controller", gvr, queue.NewQueueOperationsCtx(), typed.NewRegistry(), record.NewBroadcaster(),
+		func(_ context.Context, _ schema.GroupVersionResource, _, _ string) {}, opts...)
+}
+
+func TestNewOwnedResourceControllerWithQueue(t *testing.T) {
+	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	defer q.ShutDown()
+	c := newTestOwnedController(WithQueue(q))
+	require.Same(t, q, c.Queue)
+}
+
+func TestNewOwnedResourceControllerDefaultQueue(t *testing.T) {
+	c := newTestOwnedController()
+	require.NotNil(t, c.Queue)
+	c.Queue.ShutDown()
+}
+
+// NewOwnedController builds the same controller as NewOwnedResourceController,
+// without a v1 registry: it runs each queued key through the sync function,
+// and takes the same options.
+func TestNewOwnedController(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "example.com", Version: "v1", Resource: "mytypes"}
+	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	synced := make(chan string, 1)
+	controller := NewOwnedController(textlogger.NewLogger(textlogger.NewConfig()), "my-controller", gvr, queue.NewQueueOperationsCtx(), record.NewBroadcaster(),
+		func(_ context.Context, _ schema.GroupVersionResource, namespace, name string) {
+			synced <- namespace + "/" + name
+		}, WithQueue(q))
+	require.Same(t, q, controller.Queue)
+	require.Nil(t, controller.Registry)
+	require.Equal(t, gvr, controller.Owned)
+	require.Equal(t, "my-controller", controller.Name())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go controller.Start(ctx, 1)
+	controller.Queue.Add(cachekeys.GVRMetaNamespaceKeyer(gvr, "test/obj"))
+	select {
+	case got := <-synced:
+		require.Equal(t, "test/obj", got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the key was not synced")
+	}
 }
 
 func TestControllerQueueDone(t *testing.T) {
