@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/authzed/controller-idioms/handler"
@@ -102,10 +103,65 @@ func TestOperationsRequeueAPIErrFiresExactlyOnce(t *testing.T) {
 		require.Zero(t, *done)
 	})
 
-	t.Run("non-retryable marks done, once", func(t *testing.T) {
+	t.Run("non-retryable requeues rate-limited, once, never done", func(t *testing.T) {
 		ops, done, requeues := setup()
 		ops.RequeueAPIErr(errors.New("permanent"))
-		require.Empty(t, *requeues)
-		require.Equal(t, 1, *done)
+		require.Equal(t, []time.Duration{0}, *requeues)
+		require.Zero(t, *done)
+	})
+}
+
+// With no error there is nothing to retry: RequeueAPIErr(nil) marks the key
+// done, as it always has.
+func TestRequeueAPIErrNilIsDone(t *testing.T) {
+	var doneCalls int
+	var requeues []time.Duration
+	ops := NewOperations(
+		func() { doneCalls++ },
+		func(d time.Duration) { requeues = append(requeues, d) },
+		func() {},
+	)
+	ops.RequeueAPIErr(nil)
+	require.Equal(t, 1, doneCalls)
+	require.Empty(t, requeues)
+	require.NoError(t, ops.Error())
+}
+
+func TestRequeueAPIErrNeverMarksDone(t *testing.T) {
+	gr := schema.GroupResource{Resource: "things"}
+	cases := map[string]error{
+		"forbidden":           apierrors.NewForbidden(gr, "x", errors.New("no")),
+		"invalid":             apierrors.NewInvalid(schema.GroupKind{Kind: "Thing"}, "x", nil),
+		"bad request":         apierrors.NewBadRequest("x"),
+		"conflict":            apierrors.NewConflict(gr, "x", errors.New("stale")),
+		"not found":           apierrors.NewNotFound(gr, "x"),
+		"service unavailable": apierrors.NewServiceUnavailable("x"),
+	}
+	for name, err := range cases {
+		t.Run(name, func(t *testing.T) {
+			var doneCalls int
+			var requeues []time.Duration
+			ops := NewOperations(
+				func() { doneCalls++ },
+				func(d time.Duration) { requeues = append(requeues, d) },
+				func() {},
+			)
+			ops.RequeueAPIErr(err)
+			require.Zero(t, doneCalls)
+			require.Equal(t, []time.Duration{0}, requeues)
+		})
+	}
+
+	t.Run("suggested delay", func(t *testing.T) {
+		var doneCalls int
+		var requeues []time.Duration
+		ops := NewOperations(
+			func() { doneCalls++ },
+			func(d time.Duration) { requeues = append(requeues, d) },
+			func() {},
+		)
+		ops.RequeueAPIErr(apierrors.NewTooManyRequests("x", 3))
+		require.Zero(t, doneCalls)
+		require.Equal(t, []time.Duration{3 * time.Second}, requeues)
 	})
 }

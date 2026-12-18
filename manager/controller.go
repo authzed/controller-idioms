@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -149,10 +150,12 @@ func (c *OwnedResourceController) processNext(ctx context.Context) bool {
 		cancel()
 		c.Queue.Forget(key)
 	}
+	var rateLimited atomic.Bool
 	requeue := func(after time.Duration) {
 		logr.FromContextOrDiscard(ctx).V(5).Info("requeue", "key", key, "after", after)
 		cancel()
 		if after == 0 {
+			rateLimited.Store(true)
 			c.Queue.AddRateLimited(key)
 			return
 		}
@@ -162,7 +165,12 @@ func (c *OwnedResourceController) processNext(ctx context.Context) bool {
 	ctx = c.WithValue(ctx, queue.NewOperations(done, requeue, cancel))
 
 	c.sync(ctx, *gvr, namespace, name)
-	done()
+	// Forgetting after a rate-limited requeue would reset its backoff.
+	if rateLimited.Load() {
+		cancel()
+	} else {
+		done()
+	}
 	<-ctx.Done()
 
 	return true
