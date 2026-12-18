@@ -4,15 +4,18 @@ package dsk_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 
 	dsk "github.com/authzed/controller-idioms/dsk"
@@ -290,6 +293,133 @@ func TestTransport_TypedBuffersWatchEvents(t *testing.T) {
 	})
 }
 
+func TestTransport_WatchFaultFires(t *testing.T) {
+	watchErr := errors.New("simulated watch error")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// If the transport lets the request through, return a valid watch response.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := testRestConfig(t, srv.URL)
+	d := dsk.New(t, dsk.WithFaults(
+		dsk.ErrorFault(watchErr).OnVerb("watch"),
+	))
+	client, err := d.DynamicFromConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = client.Resource(transportCmGVR).Namespace("default").Watch(t.Context(), metav1.ListOptions{})
+	if !errors.Is(err, watchErr) {
+		t.Fatalf("expected watch fault error %q, got %v", watchErr, err)
+	}
+}
+
+// Over HTTP a fault sees the same verbs as on a fake: a GET of a collection
+// is a list, and a DELETE of a collection is a delete-collection.
+func TestTransport_FaultVerbs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/default/configmaps":
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"1"},"items":[]}`))
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm1","namespace":"default","resourceVersion":"1"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	ctx := t.Context()
+	calls := map[string]func(dynamic.ResourceInterface) error{
+		"get": func(ri dynamic.ResourceInterface) error {
+			_, err := ri.Get(ctx, "cm1", metav1.GetOptions{})
+			return err
+		},
+		"list": func(ri dynamic.ResourceInterface) error {
+			_, err := ri.List(ctx, metav1.ListOptions{})
+			return err
+		},
+		"delete": func(ri dynamic.ResourceInterface) error {
+			return ri.Delete(ctx, "cm1", metav1.DeleteOptions{})
+		},
+		"delete-collection": func(ri dynamic.ResourceInterface) error {
+			return ri.DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})
+		},
+	}
+	for faultVerb := range calls {
+		t.Run(faultVerb, func(t *testing.T) {
+			boom := errors.New("boom")
+			d := dsk.New(t, dsk.WithFaults(dsk.ErrorFault(boom).OnVerb(faultVerb)))
+			client, err := d.DynamicFromConfig(testRestConfig(t, srv.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ri := client.Resource(transportCmGVR).Namespace("default")
+			for callVerb, call := range calls {
+				err := call(ri)
+				if fired := errors.Is(err, boom); fired != (callVerb == faultVerb) {
+					t.Errorf("OnVerb(%q) on a %s call: fired=%v (err %v)", faultVerb, callVerb, fired, err)
+				}
+			}
+		})
+	}
+}
+
+// TestFault_HoldUnblocksOnContextCancel verifies that cancelling the per-request
+// context unblocks a HoldFault in the transport path. The reactor (fake client)
+// path does not expose the per-request context to reactors, so this must be
+// tested via DynamicFromConfig.
+func TestFault_HoldUnblocksOnContextCancel(t *testing.T) {
+	// Minimal server that blocks GET requests until the client disconnects.
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	d := dsk.New(t)
+	hold, _ := dsk.HoldFault()
+	d.InjectFault(hold.OnVerb("get"))
+
+	client, err := d.DynamicFromConfig(testRestConfig(t, srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Resource(transportCmGVR).Namespace("default").Get(ctx, "cm1", metav1.GetOptions{})
+		done <- err
+	}()
+
+	// Verify the call is blocked. synctest cannot be used here: the hold fault
+	// blocks in a select on ctx.Done(), and cancel() (which fires ctx.Done()) is
+	// called from the same scope, making the channel signable from the bubble —
+	// preventing synctest from considering the goroutine durably blocked.
+	select {
+	case err := <-done:
+		t.Fatalf("expected call to be blocked before cancel, got %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error after context cancel, got nil")
+		}
+	case <-t.Context().Done():
+		t.Fatal("call did not unblock after context cancel")
+	}
+}
+
 func TestGVRFromPath(t *testing.T) {
 	podsGVR := schema.GroupVersionResource{Version: "v1", Resource: "pods"}
 	nodesGVR := schema.GroupVersionResource{Version: "v1", Resource: "nodes"}
@@ -347,6 +477,37 @@ func TestGVRFromPath(t *testing.T) {
 			}
 			if gotNS != tt.wantNS {
 				t.Errorf("ns: got %q, want %q", gotNS, tt.wantNS)
+			}
+		})
+	}
+}
+
+func TestObjectNameFromPath(t *testing.T) {
+	tests := []struct {
+		path     string
+		wantName string
+	}{
+		// collection (no object name)
+		{"/api/v1/namespaces/default/pods", ""},
+		{"/api/v1/nodes", ""},
+		{"/apis/apps/v1/namespaces/default/deployments", ""},
+		// named object
+		{"/api/v1/namespaces/default/pods/mypod", "mypod"},
+		{"/api/v1/nodes/mynode", "mynode"},
+		{"/apis/apps/v1/namespaces/default/deployments/myapp", "myapp"},
+		// subresource — should return the object name, not the subresource segment
+		{"/api/v1/namespaces/default/pods/mypod/status", "mypod"},
+		{"/api/v1/namespaces/default/pods/mypod/log", "mypod"},
+		{"/apis/apps/v1/namespaces/default/deployments/myapp/scale", "myapp"},
+		// unrecognised path
+		{"/healthz", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			got := dsk.ObjectNameFromPath(tt.path)
+			if got != tt.wantName {
+				t.Errorf("got %q, want %q", got, tt.wantName)
 			}
 		})
 	}

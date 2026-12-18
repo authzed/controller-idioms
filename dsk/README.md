@@ -23,6 +23,8 @@ Some classes of controller bugs are hard to test with standard approaches:
   the permutations.
 - **Delayed requeues**: a controller that requeues after five minutes or an
   hour does its work then, and a test cannot wait that long.
+- **Failures and partitions**: a write that fails once, or a region that drops
+  off the network, takes code paths a healthy fake never reaches.
 
 DSK makes these testable:
 
@@ -35,6 +37,9 @@ DSK makes these testable:
 3. **Virtual time**: inside a `testing/synctest` bubble, `Advance(time.Hour)`
    runs an hour of the controller's life in milliseconds, and every requeue
    fires at its deadline, in order.
+4. **Fault injection**: make chosen calls fail or stall without touching
+   controller code, and cut one of several named clusters off with
+   `Partition`.
 
 ## How it works
 
@@ -130,7 +135,7 @@ so the test needs no sleep. With `TickUntilSteady(1)` the test fails, and
 says why:
 
 ```text
-controller did not reach steady state after 1 ticks: buffered=1 pendingRVs=map[] pendingAnyEvent=map[] busy queues=
+controller did not reach steady state after 1 ticks: deliverable=1 pendingRVs=map[] pendingAnyEvent=map[] busy queues=
 ```
 
 For real clusters (envtest, kind), use `DynamicFromConfig` or
@@ -314,6 +319,129 @@ item is next dequeued, but `NextRequeue()` ignores them and `Advance` does
 not stop for them. Advance by a duration that covers the limiter's delay, or
 use `NewRateLimitingQueue`.
 
+## Faults
+
+`d.InjectFault` makes chosen calls fail or stall, with no change to the
+controller. `TestExample_InjectFault` runs `startController` with a reconcile
+that records the Widget's generation in `status.observedGeneration`, and
+asks to try again in a second when the write fails. The first status write
+fails with a conflict:
+
+```go
+var failures []error
+startController(t, d, client, func(name string) (requeueAfter time.Duration) {
+	if err := markObserved(t, client, name); err != nil {
+		failures = append(failures, err)
+		return time.Second // try again in a second
+	}
+	return 0
+})
+
+conflict := apierrors.NewConflict(widget.GVR.GroupResource(), "web", errors.New("the object has been modified"))
+d.InjectFault(dsk.ErrorFault(conflict).OnVerb("update").OnSubresource("status").Times(1))
+
+create(t, client, widget.GVR, newWidget("web", 3))
+d.TickUntilSteady(2)
+if len(failures) != 1 || !apierrors.IsConflict(failures[0]) {
+	t.Fatalf("failures = %v, want one conflict", failures)
+}
+
+// The retry is a requeue a second out. Advance fires it, and this
+// time the write goes through.
+d.Advance(time.Second)
+if got := observedGeneration(t, client, "web"); got != 1 {
+	t.Fatalf("web has status.observedGeneration %d, want 1", got)
+}
+```
+
+A controller that dropped the error and did not requeue fails with
+`web has status.observedGeneration 0, want 1`.
+
+`ErrorFault` returns an error for matching calls. `DelayFault` adds latency
+before forwarding the call. `HoldFault` returns a fault and a release
+function, and blocks matching calls until release is called. All three
+implement `FaultBuilder` with chainable selectors:
+
+| Selector | Matches on |
+|---|---|
+| `OnVerb(verb)` | API verb: `"get"`, `"list"`, `"watch"`, `"create"`, `"update"`, `"patch"`, `"delete"` |
+| `OnResource(gvr)` | `schema.GroupVersionResource` |
+| `OnNamespace(ns)` | namespace string |
+| `OnName(name)` | object name (watches have no name, so `OnName` never matches a watch) |
+| `OnSubresource(sub)` | subresource, for example `"status"`; `""` is the main resource. Unset matches any subresource |
+| `OnCluster(name)` | calls through clients wrapped with `InCluster(name)`; see [Several clusters](#several-clusters) |
+| `Times(n)` | not a selector: the fault fires only for its first `n` matching calls |
+
+Unset selectors match everything. Selectors compose with AND. Each selector
+returns a copy, so one builder can be the base of several faults (copies
+made after `Times` share its count).
+
+For conditions the selectors cannot express, `FaultFunc(f)` returns a fault
+that calls `f(verb, gvr, namespace, name, subresource)` for every call. A
+non-nil error fires the fault and is returned to the caller; nil leaves the
+call alone. `f` runs under the fault set's lock, so it must be quick and must
+not call back into the DSK.
+
+When several faults match a call, the one injected last fires.
+`d.RemoveFault(h)` removes one fault, `d.ClearFaults()` removes them all,
+and `dsk.WithFaults(...)` passed to `New` injects faults from the start.
+
+## Several clusters
+
+A controller that talks to more than one apiserver gets one fake per
+cluster, each wrapped with a name: `d.Dynamic(fake, dsk.InCluster("eu"))`.
+DSK keeps each cluster's watches, handlers and expected events apart, so the
+same GVR, namespace and selector watched on two clusters do not collide, and
+one `Tick` waits for the handlers on all of them. `PendingEvent.Cluster()`
+names an event's cluster. A client wrapped without `InCluster` is in
+cluster `""`. `OnCluster(name)` scopes a fault to one cluster.
+
+`d.Partition(name)` cuts a cluster off, as a network partition would. Every
+call through its clients, reads and watches included, fails with a
+connection-refused error (`utilnet.IsConnectionRefused`), and watch events
+from it stay in DSK: `Tick`, `Step`, `Buffer`, `WaitForEvents` and
+`IsSteady` leave them out. `d.RemoveFault(h)` heals it, and the next `Tick`
+delivers the held events in their original order. Two gaps: `Flush` delivers
+the events it is given, so a slice from a `Buffer` call made before
+`Partition` still delivers that cluster's events; and over HTTP only resource
+requests fail, while discovery (`/api`, `/apis`) still reaches the server.
+
+`TestExample_Partition` writes three Widgets to `eu`, then cuts `eu` off
+before their events reach the controller. `queueNewWidgets` returns a queue
+that a cache on one cluster adds each new Widget's name to:
+
+```go
+us := newClient(t, d, dsk.InCluster("us"))
+eu := newClient(t, d, dsk.InCluster("eu"))
+usQueue := queueNewWidgets(t, d, us)
+euQueue := queueNewWidgets(t, d, eu)
+
+for _, name := range []string{"a", "b", "c"} {
+	create(t, eu, widget.GVR, newWidget(name, 1))
+}
+partition := d.Partition("eu")
+
+_, err := eu.Resource(widget.GVR).Namespace("default").Get(t.Context(), "a", metav1.GetOptions{})
+if !utilnet.IsConnectionRefused(err) {
+	t.Fatalf("Get from eu: got %v, want connection refused", err)
+}
+create(t, us, widget.GVR, newWidget("web", 1))
+d.Tick()
+// us carries on; eu's events wait in DSK.
+if got, want := takeAll(usQueue), []string{"web"}; !slices.Equal(got, want) {
+	t.Fatalf("queued %v from us, want %v", got, want)
+}
+if euQueue.Len() != 0 {
+	t.Fatalf("queued %d Widgets from eu while it was cut off", euQueue.Len())
+}
+
+d.RemoveFault(partition)
+d.Tick()
+if got, want := takeAll(euQueue), []string{"a", "b", "c"}; !slices.Equal(got, want) {
+	t.Fatalf("after healing, queued %v from eu, want %v", got, want)
+}
+```
+
 ## Core API
 
 ### `DSK`
@@ -321,6 +449,7 @@ use `NewRateLimitingQueue`.
 ```go
 d := dsk.New(t, dsk.WithWaitBudget(time.Minute)) // one per test scenario; options are optional
 client := d.Dynamic(fake)                    // fake dynamic.Interface (reactor path)
+client := d.Dynamic(fake, dsk.InCluster("eu")) // a client of the cluster named eu; every client constructor takes it
 client, err := d.DynamicFromConfig(cfg)      // real dynamic client (transport path)
 client := d.Typed(fake)                      // fake kubernetes.Interface (reactor path)
 client, err := d.TypedFromConfig(cfg)        // real typed client (transport path)
@@ -342,6 +471,11 @@ ok  := d.IsSteady()                     // true when buffer empty and all queues
 ok  := d.HasPendingRequeues()           // true when an AddAfter/AddRateLimited requeue has not fired yet
 dur, ok := d.NextRequeue()              // time until the earliest requeue with a known deadline
 d.Advance(dur)                          // synctest only: move virtual time by dur, settling at each requeue deadline
+
+h   := d.InjectFault(dsk.ErrorFault(err).OnVerb("update")) // fail matching calls; also DelayFault, HoldFault, FaultFunc
+h   := d.Partition("eu")                // cut a named cluster off; its events stay buffered
+d.RemoveFault(h)                        // remove one fault, or heal a partition
+d.ClearFaults()                         // remove every fault and heal every partition
 ```
 
 `NewRateLimitingQueue` is the DSK counterpart of
@@ -382,6 +516,7 @@ Slices of `PendingEvent` can be filtered, sorted, or passed directly to
 | `GVR()` | the resource the event is for |
 | `ResourceVersion()` | the event object's resourceVersion, or `""` |
 | `Watch()` | the `WatchID` of the intercepted watch that delivers the event; unique per watch |
+| `Cluster()` | the name the event's client was given with `InCluster`, or `""` |
 
 `Buffer()` returns events in the order `Tick` delivers them. Each watch keeps
 its arrival order, as an apiserver guarantees for one watch. Across watches,
@@ -460,8 +595,9 @@ types**:
   group-version-resource paths are intercepted transparently.
 
 On fake clients every write, `Apply` and `ApplyStatus` included (fakes send
-them as apply patches), reaches DSK's reactor, which records the watch events
-the write owes, and answers the write with the fake's own reactors. No
+them as apply patches), reaches DSK's reactor, which runs the faults, records
+the watch events the write owes, and answers the write with the fake's own
+reactors. No
 wrapper is involved.
 
 ### The fake's reaction chain
@@ -470,11 +606,12 @@ wrapper is involved.
 the fake's own reactors before the call:
 
 - DSK copies the fake's reaction chain once, inside `Dynamic` or `Typed`, and
-  puts its own reactor in front. DSK's reactor answers each action with the
-  copied chain.
+  puts its own reactor in front. DSK's reactor runs the faults and answers
+  each action with the copied chain.
 - A reactor prepended after the call runs in front of DSK's. If it handles an
-  action, DSK's write expectations do not run for that action. A watch
-  reactor prepended after the call also bypasses DSK's watch interception.
+  action, DSK's faults and write expectations do not run for that action. A
+  watch reactor prepended after the call also bypasses DSK's watch
+  interception.
 - A reactor appended after the call never runs: DSK's reactor answers every
   action except a watch, with an error if no reactor in the copied chain
   handles it.

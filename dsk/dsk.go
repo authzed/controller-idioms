@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync"
 	"testing/synctest"
 	"time"
 
@@ -63,10 +64,48 @@ type PendingEvent struct {
 	id      uint64
 }
 
+// Cluster returns the name of the cluster the event came from: the name its
+// client was given with InCluster, or "" for an unnamed client.
+func (p PendingEvent) Cluster() string { return p.cluster }
+
 // DSK is the simulation coordinator. Create one per test scenario with New().
 type DSK struct {
 	tb     TB
 	engine *engine
+	faults *faultSet
+	// clusters maps each wrapped client to the cluster name it was given.
+	clusters sync.Map
+}
+
+// ClientOption configures a client DSK wraps.
+type ClientOption func(*clientConfig)
+
+type clientConfig struct {
+	cluster string
+}
+
+// InCluster names the cluster a client talks to. Clients given the same name
+// are one cluster. Watches, handlers and expected events are kept apart per
+// cluster, faults can be scoped to one (FaultBuilder.OnCluster), and Partition
+// cuts one off. A client without a name is in cluster "".
+func InCluster(name string) ClientOption {
+	return func(c *clientConfig) { c.cluster = name }
+}
+
+func clientOptions(opts []ClientOption) clientConfig {
+	var c clientConfig
+	for _, o := range opts {
+		o(&c)
+	}
+	return c
+}
+
+// clusterOf returns the cluster name client was wrapped with, or "".
+func (d *DSK) clusterOf(client any) string {
+	if v, ok := d.clusters.Load(client); ok {
+		return v.(string)
+	}
+	return ""
 }
 
 // helperTB returns the underlying TB as a helperMarker, or a no-op one when
@@ -113,6 +152,7 @@ func New(tb TB, opts ...Option) *DSK {
 	d := &DSK{
 		tb:     tb,
 		engine: eng,
+		faults: newFaultSet(),
 	}
 	for _, o := range opts {
 		o(d)
@@ -137,15 +177,26 @@ func WithWaitBudget(d time.Duration) Option {
 	return func(dsk *DSK) { dsk.engine.budget = d }
 }
 
+// WithFaults sets initial faults on the DSK instance.
+func WithFaults(faults ...Fault) Option {
+	return func(d *DSK) {
+		for _, f := range faults {
+			d.faults.add(f)
+		}
+	}
+}
+
 // Dynamic instruments a fake dynamic client so its watch events are buffered
 // until Flush is called, and returns it. Writes, Apply included, still run
 // through the fake's own reactors. For real HTTP clients use DynamicFromConfig.
 //
 // Dynamic captures the fake's reaction chain, as described at Typed.
-func (d *DSK) Dynamic(underlying dynamic.Interface) dynamic.Interface {
+func (d *DSK) Dynamic(underlying dynamic.Interface, opts ...ClientOption) dynamic.Interface {
 	d.helperTB().Helper()
 	if r, ok := underlying.(reactable); ok {
-		installReactors(d.tb.Context(), r, d.engine, d.tb, "")
+		cfg := clientOptions(opts)
+		d.clusters.Store(underlying, cfg.cluster)
+		installReactors(d.tb.Context(), r, d.engine, d.faults, d.tb, cfg.cluster)
 		return underlying
 	}
 	d.tb.Fatalf("dsk: unsupported dynamic.Interface; for real clients use d.DynamicFromConfig(cfg)")
@@ -153,24 +204,30 @@ func (d *DSK) Dynamic(underlying dynamic.Interface) dynamic.Interface {
 }
 
 // WrapInformer wraps inf so DSK tracks its event handlers, registering them
-// under gvr, namespace and selector (nil or labels.Everything() match all).
-// It has the signature of informers.InformerWrapper: pass it to
-// informers.WithInformerWrapper so Tick and Flush wait for the handlers of
-// every cache an informers.Set builds. For an informer built another way,
-// call it directly on the informer before adding handlers.
-func (d *DSK) WrapInformer(_ dynamic.Interface, gvr schema.GroupVersionResource, namespace string, selector labels.Selector, inf cache.SharedIndexInformer) cache.SharedIndexInformer {
-	return wrapInformer(d.engine, "", gvr, namespace, selector, inf)
+// under the cluster client was wrapped in, gvr, namespace and selector (nil or
+// labels.Everything() match all). It has the signature of
+// informers.InformerWrapper: pass it to informers.WithInformerWrapper so Tick
+// and Flush wait for the handlers of every cache an informers.Set builds. For
+// an informer built another way, call it directly on the informer before
+// adding handlers.
+func (d *DSK) WrapInformer(client dynamic.Interface, gvr schema.GroupVersionResource, namespace string, selector labels.Selector, inf cache.SharedIndexInformer) cache.SharedIndexInformer {
+	return wrapInformer(d.engine, d.clusterOf(client), gvr, namespace, selector, inf)
 }
 
 // DynamicFromConfig creates a dynamic client from cfg with DSK watch buffering
 // and write RV tracking. Use this for real Kubernetes clusters (envtest, kind).
 // For fake clients, use Dynamic(fake).
-func (d *DSK) DynamicFromConfig(cfg *rest.Config) (dynamic.Interface, error) {
+func (d *DSK) DynamicFromConfig(cfg *rest.Config, opts ...ClientOption) (dynamic.Interface, error) {
+	cc := clientOptions(opts)
 	cfgCopy := rest.CopyConfig(cfg)
 	cfgCopy.Wrap(func(rt http.RoundTripper) http.RoundTripper {
-		return &dskTransport{underlying: rt, engine: d.engine, tb: d.tb}
+		return &dskTransport{underlying: rt, engine: d.engine, faults: d.faults, tb: d.tb, cluster: cc.cluster}
 	})
-	return dynamic.NewForConfig(cfgCopy)
+	client, err := dynamic.NewForConfig(cfgCopy)
+	if err == nil {
+		d.clusters.Store(client, cc.cluster)
+	}
+	return client, err
 }
 
 // Typed instruments a kubernetes.Interface for DSK watch buffering and write
@@ -184,21 +241,23 @@ func (d *DSK) DynamicFromConfig(cfg *rest.Config) (dynamic.Interface, error) {
 // Typed and Dynamic capture the fake's reaction chain. Add the fake's own
 // reactors before the call:
 //   - DSK copies the fake's reaction chain once, inside the call, and puts its
-//     own reactor in front. DSK's reactor records the watch events the write
-//     owes, and answers the action with the copied chain.
+//     own reactor in front. DSK's reactor runs the faults, records the watch
+//     events the write owes, and answers the action with the copied chain.
 //   - A reactor prepended after the call runs in front of DSK's. If it
-//     handles an action, DSK's write expectations do not run for that action.
-//     A watch reactor prepended after the call also bypasses DSK's watch
-//     interception.
+//     handles an action, DSK's faults and write expectations do not run for
+//     that action. A watch reactor prepended after the call also bypasses
+//     DSK's watch interception.
 //   - A reactor appended after the call never runs: DSK's reactor answers
 //     every action except a watch, with an error if no reactor in the copied
 //     chain handles it.
 //
 // For real kubernetes clients, use TypedFromConfig instead.
-func (d *DSK) Typed(underlying kubernetes.Interface) kubernetes.Interface {
+func (d *DSK) Typed(underlying kubernetes.Interface, opts ...ClientOption) kubernetes.Interface {
 	d.helperTB().Helper()
 	if r, ok := underlying.(reactable); ok {
-		installReactors(d.tb.Context(), r, d.engine, d.tb, "")
+		cfg := clientOptions(opts)
+		d.clusters.Store(underlying, cfg.cluster)
+		installReactors(d.tb.Context(), r, d.engine, d.faults, d.tb, cfg.cluster)
 		return underlying
 	}
 	d.tb.Fatalf("dsk: unsupported kubernetes.Interface; for real clients use d.TypedFromConfig(cfg)")
@@ -208,10 +267,11 @@ func (d *DSK) Typed(underlying kubernetes.Interface) kubernetes.Interface {
 // TypedFromConfig creates a typed Kubernetes client from cfg with DSK watch
 // buffering and write RV tracking. Use this for real Kubernetes clusters
 // (envtest, kind). For fake clients, use Typed(fake).
-func (d *DSK) TypedFromConfig(cfg *rest.Config) (kubernetes.Interface, error) {
+func (d *DSK) TypedFromConfig(cfg *rest.Config, opts ...ClientOption) (kubernetes.Interface, error) {
+	cc := clientOptions(opts)
 	cfgCopy := rest.CopyConfig(cfg)
 	cfgCopy.Wrap(func(rt http.RoundTripper) http.RoundTripper {
-		return &dskTransport{underlying: rt, engine: d.engine, tb: d.tb}
+		return &dskTransport{underlying: rt, engine: d.engine, faults: d.faults, tb: d.tb, cluster: cc.cluster}
 	})
 	return kubernetes.NewForConfig(cfgCopy)
 }
@@ -687,4 +747,43 @@ func inBubble() (ok bool) {
 	}()
 	synctest.Wait()
 	return true
+}
+
+// InjectFault adds a fault to the DSK instance. Returns a handle for removal.
+func (d *DSK) InjectFault(f Fault) FaultHandle {
+	return d.faults.add(f)
+}
+
+// RemoveFault removes a previously injected fault. Removing a Partition
+// heals it: the next Tick delivers the events held during it.
+func (d *DSK) RemoveFault(h FaultHandle) {
+	d.faults.remove(h)
+	d.engine.unhold(h)
+}
+
+// ClearFaults removes all active faults, healing every partition.
+func (d *DSK) ClearFaults() {
+	d.faults.clear()
+	d.engine.unholdAll()
+}
+
+// Partition cuts cluster off from the clients DSK wraps for it, as a network
+// partition would. Until RemoveFault(h) heals it:
+//   - every request through those clients, reads and watches included,
+//     fails with a connection-refused error (utilnet.IsConnectionRefused);
+//   - watch events from cluster, such as those for writes another actor
+//     makes to its fake, stay buffered: Tick, Step, Buffer, WaitForEvents
+//     and IsSteady leave them out.
+//
+// After it heals, the next Tick delivers the held events in their original
+// order.
+//
+// Two gaps: Flush delivers the events it is given, so a slice from a Buffer
+// call made before Partition still delivers that cluster's events. And on
+// the HTTP path (DynamicFromConfig, TypedFromConfig) only resource requests
+// fail; discovery requests (/api, /apis) still reach the server.
+func (d *DSK) Partition(cluster string) FaultHandle {
+	h := d.faults.add(partitionFault(cluster))
+	d.engine.hold(h, cluster)
+	return h
 }
