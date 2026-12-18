@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/authzed/controller-idioms/informers"
+	"github.com/authzed/controller-idioms/typed"
 )
 
 var secretsGVR = corev1.SchemeGroupVersion.WithResource("secrets")
@@ -245,6 +246,39 @@ func ExampleWithInformerWrapper() {
 	// new informer: secrets in default
 	// a and b share: true
 	// a and c share: false
+}
+
+// A v1 controller already runs its informers through a typed.Registry.
+// FromRegistry reads one of them as a typed Cache, so v2 code can use the
+// Cache API before the controller moves its informers to a Set. The
+// registry still owns the informer: closing the Cache does not stop it.
+func ExampleFromRegistry() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// v1: the registry and factory the controller already has.
+	registry := typed.NewRegistry()
+	factoryKey := typed.NewFactoryKey("widget-controller", "local", "secrets")
+	factory := registry.MustNewFilteredDynamicSharedInformerFactory(factoryKey, fakeClient(
+		&corev1.Secret{Namespace: "default", Name: "db-credentials", Data: map[string][]byte{"username": []byte("admin")}},
+	), 0, metav1.NamespaceAll, nil)
+	factory.ForResource(secretsGVR)
+	factory.Start(ctx.Done())
+	factory.WaitForCacheSync(ctx.Done())
+
+	// v2: the same informer, read as a Cache of *corev1.Secret.
+	secrets, err := informers.FromRegistry[*corev1.Secret](registry, typed.NewRegistryKey(factoryKey, secretsGVR))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer secrets.Close()
+
+	secret, _ := secrets.Get("default", "db-credentials")
+	fmt.Println("username:", string(secret.Data["username"]))
+
+	// Output:
+	// username: admin
 }
 
 // fakeClient is a dynamic client serving objs, standing in for a real

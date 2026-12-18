@@ -10,6 +10,12 @@
 // behavior respectively), so each type has methods to convert between them.
 //
 // See other files for helpers to compose or wrap handlers and builders.
+//
+// # Moving to state steps
+//
+// A controller can move from handler chains to state steps one handler at a
+// time. AsStep runs an existing handler, unchanged, as a step in a
+// state.Sequence: the steps after it become the handler's Next (Example).
 package handler
 
 import (

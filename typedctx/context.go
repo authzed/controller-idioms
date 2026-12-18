@@ -54,6 +54,15 @@
 //			// now this succeeds, and returns the unboxed value
 //			CtxExpensiveObject.MustValue(ctx)
 //		}
+//
+// # Using typedctx keys with state steps
+//
+// A controller moving to state steps keeps its typedctx keys. A step that
+// reads a key takes a MustValueContext, which every typedctx key already
+// is. A step that stores a value takes a key with Set; AsCtxKey gives a
+// typedctx key that method (ExampleAsCtxKey). BoxStep is BoxBuilder for a
+// state pipeline: it makes the box a state.Parallel branch fills
+// (ExampleBoxedKey_BoxStep).
 package typedctx
 
 import (
