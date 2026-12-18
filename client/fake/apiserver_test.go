@@ -69,6 +69,16 @@ func rvInt(t *testing.T, u *unstructured.Unstructured) int64 {
 	return n
 }
 
+func TestAPIServerSemantics_Reported(t *testing.T) {
+	type reporter interface{ APIServerSemantics() bool }
+	r, ok := semanticsClient().(reporter)
+	require.True(t, ok)
+	require.True(t, r.APIServerSemantics())
+	r, ok = fake.NewClient(kscheme.Scheme).(reporter)
+	require.True(t, ok)
+	require.False(t, r.APIServerSemantics())
+}
+
 func TestAPIServerSemantics_AssignsMetadata(t *testing.T) {
 	ctx := context.Background()
 	cms := semanticsClient().Resource(configMapsGVR).Namespace("ns")
