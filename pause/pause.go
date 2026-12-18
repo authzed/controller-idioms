@@ -11,6 +11,10 @@
 // an external resource (like a Database) is in a bad state, and it is
 // unreasonable to continuously poll for changes. SelfPause should be used
 // sparingly, a controller should almost always prefer to backoff/retry.
+//
+// Both handler-based (Handler, SelfPauseHandler) and state-based (Pause,
+// SelfPause) APIs are provided; see the state package for pipeline
+// composition. The Example function shows Pause as the first step of a pass.
 package pause
 
 import (
@@ -32,6 +36,8 @@ const ConditionTypePaused = "Paused"
 // HasStatusConditions is an interface that any object implementing standard
 // condition accessors will satisfy.
 type HasStatusConditions interface {
+	// comparable is required so K can instantiate typedctx.DefaultingKey[K]
+	// in Handler and SelfPauseHandler.
 	comparable
 	metav1.Object
 	FindStatusCondition(conditionType string) *metav1.Condition
